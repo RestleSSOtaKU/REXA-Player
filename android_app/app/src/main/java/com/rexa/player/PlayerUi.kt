@@ -2,6 +2,7 @@ package com.rexa.player
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -281,7 +283,13 @@ fun PlaybackBar(
             Slider(
                 value = volume,
                 onValueChange = onVolume,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = { onVolume(0.44f) },
+                        )
+                    },
                 colors = SliderDefaults.colors(
                     thumbColor = accent,
                     activeTrackColor = accent.copy(alpha = 0.9f),

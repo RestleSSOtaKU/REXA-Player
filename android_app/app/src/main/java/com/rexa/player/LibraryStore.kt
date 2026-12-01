@@ -83,8 +83,8 @@ class LibraryStore(context: Context) {
     fun loadShuffle(): Boolean = prefs.getBoolean("shuffle", false)
     fun saveShuffle(enabled: Boolean) = prefs.edit().putBoolean("shuffle", enabled).apply()
 
-    fun loadSortMode(): String = prefs.getString("sortMode", SortMode.NAME.name) ?: SortMode.NAME.name
-    fun saveSortMode(mode: String) = prefs.edit().putString("sortMode", mode).apply()
+    fun loadSortMode(): String = SortMode.ARTIST_ALBUM.name
+    fun saveSortMode(mode: String) = prefs.edit().putString("sortMode", SortMode.ARTIST_ALBUM.name).apply()
 
     fun loadSearch(): String = prefs.getString("search", "") ?: ""
     fun saveSearch(query: String) = prefs.edit().putString("search", query).apply()

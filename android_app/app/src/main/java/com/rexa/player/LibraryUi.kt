@@ -84,7 +84,6 @@ fun LibraryScreen(
     search: String,
     onSearch: (String) -> Unit,
     sort: SortMode,
-    onSort: (SortMode) -> Unit,
     isScanning: Boolean,
     accent: Color = RexaColors.Crimson,
     density: LibraryDensity = LibraryDensity.COMFORTABLE,
@@ -109,24 +108,14 @@ fun LibraryScreen(
         selectedUris = emptySet()
     }
 
-    val indexEntries = remember(rows, sort) {
+    val indexEntries = remember(rows) {
         buildList {
             rows.forEachIndexed { idx, row ->
-                when (row) {
-                    is LibraryRowModel.Header -> {
-                        val label = when (sort) {
-                            SortMode.ARTIST_ALBUM -> row.title.trim().firstOrNull()?.uppercaseChar()?.let {
-                                if (it.isLetterOrDigit()) it.toString() else "#"
-                            } ?: "#"
-                            else -> null
-                        }
-                        if (label != null) add(label to idx)
-                    }
-                    is LibraryRowModel.Track -> if (sort == SortMode.NAME) {
-                        val c = row.track.name.trim().firstOrNull()?.uppercaseChar() ?: '#'
-                        val key = if (c.isLetterOrDigit()) c.toString() else "#"
-                        if (none { it.first == key }) add(key to idx)
-                    }
+                if (row is LibraryRowModel.Header) {
+                    val label = row.title.trim().firstOrNull()?.uppercaseChar()?.let {
+                        if (it.isLetterOrDigit()) it.toString() else "#"
+                    } ?: "#"
+                    add(label to idx)
                 }
             }
         }.distinctBy { it.first }
@@ -229,36 +218,25 @@ fun LibraryScreen(
             ) {
                 Box {
                     OutlinedButton(
-                        onClick = { sortMenu = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.height(36.dp),
-                    ) {
-                        Text(sort.label, fontSize = 11.sp, maxLines = 1)
-                    }
-                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                        SortMode.entries.forEach { mode ->
-                            DropdownMenuItem(
-                                text = { Text(mode.label, color = if (sort == mode) accent else RexaColors.TextPrimary) },
-                                onClick = { onSort(mode); sortMenu = false },
-                            )
-                        }
-                    }
-                }
-
-                Box {
-                    OutlinedButton(
                         onClick = { densityMenu = true },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
                         Text(density.label, fontSize = 11.sp, maxLines = 1)
                     }
-                    DropdownMenu(expanded = densityMenu, onDismissRequest = { densityMenu = false }) {
-                        LibraryDensity.entries.forEach { d ->
-                            DropdownMenuItem(
-                                text = { Text(d.label, color = if (density == d) accent else RexaColors.TextPrimary) },
-                                onClick = { onDensity(d); densityMenu = false },
-                            )
+                    androidx.compose.material3.MaterialTheme(
+                        colorScheme = androidx.compose.material3.MaterialTheme.colorScheme.copy(
+                            surface = RexaColors.SurfaceRaised,
+                            onSurface = RexaColors.TextPrimary,
+                        ),
+                    ) {
+                        DropdownMenu(expanded = densityMenu, onDismissRequest = { densityMenu = false }) {
+                            LibraryDensity.entries.forEach { d ->
+                                DropdownMenuItem(
+                                    text = { Text(d.label, color = if (density == d) accent else RexaColors.TextPrimary) },
+                                    onClick = { onDensity(d); densityMenu = false },
+                                )
+                            }
                         }
                     }
                 }
@@ -279,6 +257,15 @@ fun LibraryScreen(
                         placeholder = { Text("Search", fontSize = 12.sp) },
                         modifier = Modifier.weight(1f).height(52.dp),
                         shape = RoundedCornerShape(14.dp),
+                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = RexaColors.SurfaceRaised,
+                            unfocusedContainerColor = RexaColors.SurfaceRaised,
+                            focusedBorderColor = accent.copy(alpha = 0.6f),
+                            unfocusedBorderColor = RexaColors.SurfaceRaised,
+                            focusedTextColor = RexaColors.TextPrimary,
+                            unfocusedTextColor = RexaColors.TextPrimary,
+                            cursorColor = accent,
+                        ),
                     )
                 } else {
                     Spacer(Modifier.weight(1f))
@@ -328,7 +315,7 @@ fun LibraryScreen(
                             active = row.track.uriString == activeUri,
                             selectionMode = selectionMode,
                             selected = row.track.uriString in selectedUris,
-                            showArtist = sort != SortMode.ARTIST_ALBUM,
+                            showArtist = false,
                             albumTrackCount = albumTrackCounts[row.track.uriString] ?: 0,
                             accent = accent,
                             density = density,
@@ -388,69 +375,53 @@ fun LibraryScreen(
     detailsTrack?.let { track ->
         AlertDialog(
             onDismissRequest = { detailsTrack = null },
+            containerColor = RexaColors.SurfaceRaised,
+            titleContentColor = RexaColors.TextPrimary,
+            textContentColor = RexaColors.TextSecondary,
             title = { Text("Track properties") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(track.name, fontWeight = FontWeight.SemiBold)
+                    Text(track.name, fontWeight = FontWeight.SemiBold, color = RexaColors.TextPrimary)
                     Text("Artist: ${track.artist}", fontSize = 12.sp, color = RexaColors.TextSecondary)
                     Text("Album: ${track.album}", fontSize = 12.sp, color = RexaColors.TextSecondary)
                     Text("Duration: ${fmtTimeMs(track.durationMs)}", fontSize = 12.sp, color = RexaColors.TextSecondary)
                     Text("URI: ${track.uriString}", fontSize = 11.sp, color = RexaColors.TextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
             },
-            confirmButton = { TextButton(onClick = { detailsTrack = null }) { Text("Close") } },
+            confirmButton = { TextButton(onClick = { detailsTrack = null }) { Text("Close", color = accent) } },
         )
     }
 }
 
 private fun buildLibraryRows(tracks: List<TrackItem>, sort: SortMode): List<LibraryRowModel> {
     if (tracks.isEmpty()) return emptyList()
-    return when (sort) {
-        SortMode.ARTIST_ALBUM -> {
-            val rows = mutableListOf<LibraryRowModel>()
-            var i = 0
-            var groupIdx = 0
-            while (i < tracks.size) {
-                val track = tracks[i]
-                val artist = track.artist.ifBlank { "Unknown artist" }
-                val album = track.album.ifBlank { "Unknown album" }
-                var j = i
-                while (j < tracks.size) {
-                    val t = tracks[j]
-                    val a = t.artist.ifBlank { "Unknown artist" }
-                    val al = t.album.ifBlank { "Unknown album" }
-                    if (a != artist || al != album) break
-                    j++
-                }
-                rows += LibraryRowModel.Header(
-                    key = "${groupIdx}_${artist}|${album}",
-                    title = artist,
-                    subtitle = album,
-                    sampleUri = track.uriString,
-                    count = j - i,
-                )
-                for (k in i until j) rows += LibraryRowModel.Track(tracks[k])
-                i = j
-                groupIdx++
-            }
-            rows
+    val rows = mutableListOf<LibraryRowModel>()
+    var i = 0
+    var groupIdx = 0
+    while (i < tracks.size) {
+        val track = tracks[i]
+        val artist = track.artist.ifBlank { "Unknown artist" }
+        val album = track.album.ifBlank { "Unknown album" }
+        var j = i
+        while (j < tracks.size) {
+            val t = tracks[j]
+            val a = t.artist.ifBlank { "Unknown artist" }
+            val al = t.album.ifBlank { "Unknown album" }
+            if (a != artist || al != album) break
+            j++
         }
-        SortMode.NAME -> {
-            val rows = mutableListOf<LibraryRowModel>()
-            var lastKey: String? = null
-            tracks.forEach { track ->
-                val c = track.name.trim().firstOrNull()?.uppercaseChar() ?: '#'
-                val key = if (c.isLetterOrDigit()) c.toString() else "#"
-                if (key != lastKey) {
-                    rows += LibraryRowModel.Header(key = "letter:$key", title = key)
-                    lastKey = key
-                }
-                rows += LibraryRowModel.Track(track)
-            }
-            rows
-        }
-        else -> tracks.map { LibraryRowModel.Track(it) }
+        rows += LibraryRowModel.Header(
+            key = "${groupIdx}_${artist}|${album}",
+            title = artist,
+            subtitle = album,
+            sampleUri = track.uriString,
+            count = j - i,
+        )
+        for (k in i until j) rows += LibraryRowModel.Track(tracks[k])
+        i = j
+        groupIdx++
     }
+    return rows
 }
 
 @Composable
@@ -640,11 +611,18 @@ private fun LibraryRow(
                     fontSize = density.subFontSp.sp,
                 )
             }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                DropdownMenuItem(text = { Text("Show in explorer") }, onClick = { menuOpen = false; onShowInExplorer() })
-                DropdownMenuItem(text = { Text("Delete from playlist") }, onClick = { menuOpen = false; onRemove() })
-                DropdownMenuItem(text = { Text("Select") }, onClick = { menuOpen = false; onSelect() })
-                DropdownMenuItem(text = { Text("Properties") }, onClick = { menuOpen = false; onDetails() })
+            androidx.compose.material3.MaterialTheme(
+                colorScheme = androidx.compose.material3.MaterialTheme.colorScheme.copy(
+                    surface = RexaColors.SurfaceRaised,
+                    onSurface = RexaColors.TextPrimary,
+                ),
+            ) {
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("Show in explorer", color = RexaColors.TextPrimary) }, onClick = { menuOpen = false; onShowInExplorer() })
+                    DropdownMenuItem(text = { Text("Delete from playlist", color = RexaColors.TextPrimary) }, onClick = { menuOpen = false; onRemove() })
+                    DropdownMenuItem(text = { Text("Select", color = RexaColors.TextPrimary) }, onClick = { menuOpen = false; onSelect() })
+                    DropdownMenuItem(text = { Text("Properties", color = RexaColors.TextPrimary) }, onClick = { menuOpen = false; onDetails() })
+                }
             }
         }
     }

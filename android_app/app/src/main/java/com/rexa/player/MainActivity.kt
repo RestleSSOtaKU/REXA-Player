@@ -37,6 +37,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,9 +82,6 @@ import java.io.File
 
 enum class SortMode(val label: String) {
     ARTIST_ALBUM("Artist / Album"),
-    NAME("Name"),
-    RECENT("Recent"),
-    LENGTH("Length"),
 }
 
 enum class LibraryDensity(val label: String, val rowFontSp: Float, val subFontSp: Float, val rowPadV: Int, val rowPadH: Int, val rowGap: Int, val headerFontSp: Float, val headerSubSp: Float, val coverSize: Int) {
@@ -135,10 +133,11 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
     var dspEnabled by rememberSaveable { mutableStateOf(store.loadDspEnabled()) }
     var volume by rememberSaveable { mutableFloatStateOf(store.loadVolume()) }
     var search by rememberSaveable { mutableStateOf(store.loadSearch()) }
-    var sortModeName by rememberSaveable { mutableStateOf(store.loadSortMode()) }
+    val sortModeName = SortMode.ARTIST_ALBUM.name
     var shuffle by rememberSaveable { mutableStateOf(store.loadShuffle()) }
+    val shuffleHistory = remember { mutableStateListOf<String>() }
     var libraryDensityName by rememberSaveable { mutableStateOf(store.loadLibraryDensity()) }
-    val sort = runCatching { SortMode.valueOf(sortModeName) }.getOrDefault(SortMode.ARTIST_ALBUM)
+    val sort = SortMode.ARTIST_ALBUM
     val libraryDensity = runCatching { LibraryDensity.valueOf(libraryDensityName) }.getOrDefault(LibraryDensity.COMFORTABLE)
     var message by remember { mutableStateOf<String?>(null) }
     var isScanning by remember { mutableStateOf(false) }
@@ -196,7 +195,7 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
     }
     LaunchedEffect(shuffle) { store.saveShuffle(shuffle) }
     LaunchedEffect(search) { store.saveSearch(search) }
-    LaunchedEffect(sortModeName) { store.saveSortMode(sortModeName) }
+    LaunchedEffect(Unit) { store.saveSortMode(SortMode.ARTIST_ALBUM.name) }
     LaunchedEffect(message) {
         message?.let {
             snackbar.showSnackbar(it)
@@ -206,7 +205,15 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
 
     fun currentIndex(): Int = tracks.indexOfFirst { it.uriString == current?.uriString }
 
-    fun playTrack(track: TrackItem, resumeSec: Float = 0f, autoplay: Boolean = true) {
+    fun playTrack(
+        track: TrackItem,
+        resumeSec: Float = 0f,
+        autoplay: Boolean = true,
+        fromShuffleBack: Boolean = false,
+    ) {
+        if (shuffle && !fromShuffleBack) {
+            current?.uriString?.takeIf { it != track.uriString }?.let { shuffleHistory.add(it) }
+        }
         scope.launch {
             current = track
             isPlaying = false
@@ -241,12 +248,24 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
 
     fun playRelative(offset: Int) {
         if (tracks.isEmpty()) return
-        val idx = currentIndex()
         if (shuffle) {
+            if (offset < 0) {
+                while (shuffleHistory.isNotEmpty()) {
+                    val prevUri = shuffleHistory.removeAt(shuffleHistory.lastIndex)
+                    val prevTrack = tracks.firstOrNull { it.uriString == prevUri } ?: continue
+                    playTrack(prevTrack, fromShuffleBack = true)
+                    return
+                }
+                val idx = currentIndex()
+                if (idx < 0) { playTrack(tracks.first()); return }
+                playTrack(tracks[(idx - 1).mod(tracks.size)])
+                return
+            }
             val candidates = tracks.filter { it.uriString != current?.uriString }.ifEmpty { tracks }
             playTrack(candidates.random())
             return
         }
+        val idx = currentIndex()
         if (idx < 0) {
             playTrack(tracks.first())
             return
@@ -414,7 +433,7 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
         }
     }
 
-    val visibleTracks = remember(tracks, search, sortModeName) {
+    val visibleTracks = remember(tracks, search) {
         val query = search.trim().lowercase()
         val filtered = if (query.isBlank()) {
             tracks
@@ -425,23 +444,21 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                     it.album.lowercase().contains(query)
             }
         }
-        when (sort) {
-            SortMode.ARTIST_ALBUM -> filtered.sortedWith(
-                compareBy<TrackItem> { it.artist.lowercase() }
-                    .thenBy { it.album.lowercase() }
-                    .thenBy { if (it.discNumber > 0) it.discNumber else Int.MAX_VALUE }
-                    .thenBy { if (it.trackNumber > 0) it.trackNumber else Int.MAX_VALUE }
-                    .thenBy { it.name.lowercase() },
-            )
-            SortMode.NAME -> filtered.sortedBy { it.name.lowercase() }
-            SortMode.RECENT -> filtered.sortedByDescending { it.dateAdded }
-            SortMode.LENGTH -> filtered.sortedByDescending { it.durationMs }
-        }
+        filtered.sortedWith(
+            compareBy<TrackItem> { it.artist.lowercase() }
+                .thenBy { it.album.lowercase() }
+                .thenBy { if (it.discNumber > 0) it.discNumber else Int.MAX_VALUE }
+                .thenBy { if (it.trackNumber > 0) it.trackNumber else Int.MAX_VALUE }
+                .thenBy { it.name.lowercase() },
+        )
     }
 
     if (showCaptureDialog) {
         AlertDialog(
             onDismissRequest = { showCaptureDialog = false },
+            containerColor = RexaColors.SurfaceRaised,
+            titleContentColor = RexaColors.TextPrimary,
+            textContentColor = RexaColors.TextSecondary,
             title = { Text("Capture supported apps") },
             text = {
                 Text(
@@ -455,10 +472,10 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                     showCaptureDialog = false
                     val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                     consentLauncher.launch(manager.createScreenCaptureIntent())
-                }) { Text("Continue") }
+                }) { Text("Continue", color = accent) }
             },
             dismissButton = {
-                TextButton(onClick = { showCaptureDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showCaptureDialog = false }) { Text("Cancel", color = RexaColors.TextSecondary) }
             },
         )
     }
@@ -549,7 +566,16 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
     ) {
         val accentBg = androidx.compose.ui.graphics.lerp(RexaColors.Midnight, accent, 0.08f)
         Scaffold(
-            snackbarHost = { SnackbarHost(snackbar) },
+            snackbarHost = {
+                SnackbarHost(snackbar) { data ->
+                    androidx.compose.material3.Snackbar(
+                        snackbarData = data,
+                        containerColor = RexaColors.SurfaceRaised,
+                        contentColor = RexaColors.TextPrimary,
+                        actionColor = accent,
+                    )
+                }
+            },
             containerColor = accentBg,
             topBar = {
                 TopAppBar(
@@ -701,7 +727,6 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                     search = search,
                     onSearch = { search = it },
                     sort = sort,
-                    onSort = { sortModeName = it.name },
                     isScanning = isScanning,
                     accent = accent,
                     density = libraryDensity,
