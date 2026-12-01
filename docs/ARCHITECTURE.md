@@ -8,12 +8,18 @@ For conventions and invariants see `AGENTS.md` — do not regress those.
 ```
 hrtf_core/     Rust cdylib DSP engine (zero-echo real-time HRIR binaural)
 player_ui/     Python PySide6 desktop app (Windows + macOS Apple Silicon)
-  main.py      Entry point: MainWindow, SettingsDialog, AudioEngine, threads, widgets (~5.8k lines)
-  liquid_glass.py  Glass/theme engine (Glass 2.0, macOS native glass, lava overlay) (~1.5k lines)
+  main.py      Entry point: MainWindow + RustDspLogFilter (~3.5k lines)
+  settings_dialog.py  SettingsDialog (~625 lines)
+  scope_widgets.py    StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton (~224 lines)
+  widgets.py   Widget primitives (ResetSlider, SystemSync*, ClickSeekSlider, DeviceComboBox,
+               RightClickPushButton, Marquee*, HoverPlotWidget) (~344 lines)
+  audio_engine.py  AudioEngine + _FastSofaData/_FastSofaCoords (~745 lines)
+  liquid_glass.py  Glass/theme engine (Glass 2.0, macOS native glass, lava overlay,
+                   reset_macos_window_opaque) (~1.5k lines)
   glass_lens.py    WebGPU-style GlassLensOverlay (original Glass theme only)
   dsp_bridge.py    ctypes bridge to Rust hrtf_core
-  utils/       Extracted helpers (untracked, in progress)
-  threads/     Extracted thread modules (untracked, INCOMPLETE/BROKEN)
+  utils/       Extracted helpers (helpers, dsp_helpers, cover_cache, resources, mac_tap, performance)
+  threads/     Extracted thread modules (_common, metadata, scanner, loader, export, scrobble, updater)
   assets/      Bundled icons/images
   default_sofa.npz  Pre-baked HRTF profile (skips pyfar on first boot)
 android_app/   Kotlin Android edition (com.rexa.player)
@@ -26,32 +32,26 @@ docs/          Handoff docs + this file
 
 ```
 main.py
-  ├── dsp_bridge.py            (RustDspBridge, DspParams) ──> hrtf_core/ (cdylib)
+  ├── audio_engine.py          (AudioEngine, _FastSofaData/_FastSofaCoords)
+  │     └── dsp_bridge.py      (RustDspBridge, DspParams) ──> hrtf_core/ (cdylib)
+  ├── settings_dialog.py       (SettingsDialog)
+  ├── scope_widgets.py         (StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton)
+  ├── widgets.py               (ResetSlider, SystemSync*, ClickSeekSlider, DeviceComboBox,
+  │                             RightClickPushButton, Marquee*, HoverPlotWidget)
+  ├── threads/                 (MetadataRepairThread, ScannerThread, LoaderThread,
+  │                             ExportThread, ScrobbleWorker, UpdateCheck/InstallThread)
   ├── liquid_glass.py          (make_glass_card, build_liquid_qss, LavaLampOverlay, ...)
-  │     └── glass_lens.py?     (no; glass_lens imported by main.py)
   ├── glass_lens.py            (GlassLensOverlay)
-  ├── utils/                   (helpers, dsp_helpers, cover_cache, resources, mac_tap, performance)
-  └── (inline) threads, widgets, SettingsDialog, AudioEngine, MainWindow
+  └── utils/                   (helpers, dsp_helpers, cover_cache, resources, mac_tap, performance)
 
 hrtf_core/src/lib.rs  ──> hrtf_core/src/biquad.rs
-player_ui/threads/*   (incomplete; main.py does NOT import them yet)
 ```
 
-## `player_ui/main.py` — internal map (line ranges, approximate)
+## `player_ui/main.py` — internal map
 
-| Lines | Contents |
-|---|---|
-| 1–89 | Imports, constants |
-| 90–419 | Widget primitives: ResetSlider, SystemSyncLabel/Slider, ClickSeekSlider, DeviceComboBox, RightClickPushButton, MarqueeLabel, MarqueeDelegate, MarqueeListWidget, HoverPlotWidget |
-| 420–462 | `_read_audio_tags` |
-| 463–598 | Threads: MetadataRepairThread, ScannerThread, LoaderThread, ExportThread |
-| 599–617 | RustDspLogFilter, _FastSofaData, _FastSofaCoords |
-| 618–1322 | AudioEngine (Rust DSP orchestration, SOFA load, filters, callbacks) |
-| 1323–1415 | reset_macos_window_opaque, _urlopen_resilient, _ssl_context, _parse_ver |
-| 1416–1608 | ScrobbleWorker, UpdateCheckThread, UpdateInstallThread |
-| 1609–1822 | StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton |
-| 1823–2409 | SettingsDialog |
-| 2410–5792 | MainWindow (init_ui, playback, DSP wiring, graph, scrobble/update, layout) |
+| Contents |
+|---|
+| Imports, RustDspLogFilter, MainWindow (init_ui, playback, DSP wiring, graph, scrobble/update, layout) |
 
 ## `player_ui/liquid_glass.py` — internal map
 
@@ -83,10 +83,9 @@ macOS glass (`_MacosGlassScaleFilter`, `configure_macos_glass`, `configure_macos
 
 ## Known issues / in-progress work
 
-- `player_ui/threads/` is **untracked and incomplete**: `__init__.py` imports `.metadata`, `.scrobble`,
-  `.updater` which do not exist yet. `main.py` still defines those threads inline and does not import
-  `threads/`. Do not import `threads/` until the missing modules exist.
-- `player_ui/utils/` is untracked but **imported by main.py** — it is the in-progress extraction.
-- `main.py` still contains all classes/functions; the split is not done.
+- `player_ui/utils/` and `player_ui/threads/` are untracked but **imported by main.py** — they are the
+  in-progress extraction. Do not delete or rename them without updating all imports.
+- `main.py` is now MainWindow-only (~3.5k lines); the split is essentially done. Remaining large
+  module: `liquid_glass.py` (~1.5k lines), intentionally left as one coherent theme engine.
 - Working tree has uncommitted changes (Android rebuild, main.py extraction, docs). Do not commit
   others' changes; commit only your own files.

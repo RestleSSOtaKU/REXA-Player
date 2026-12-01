@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "HuqAndroid"
+rootProject.name = "REXA-Android"
 include(":app")

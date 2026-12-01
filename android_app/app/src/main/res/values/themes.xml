@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.REXA" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/rexa_midnight</item>
+        <item name="android:statusBarColor">@color/rexa_midnight</item>
+        <item name="android:navigationBarColor">@color/rexa_midnight</item>
+    </style>
+</resources>

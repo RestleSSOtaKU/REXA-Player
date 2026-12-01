@@ -1,17 +1,19 @@
 [package]
-name = "huq_android"
-version = "0.1.0"
+name = "rexa_android"
+version = "0.2.0"
 edition = "2021"
 
 [lib]
-name = "huq_android"
-crate-type = ["cdylib"]
+name = "rexa_android"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 hrtf_core = { path = "../hrtf_core" }
 jni = "0.21"
-oboe = "0.6"
-symphonia = { version = "0.5", features = ["all"] }
-realfft = "3.4"
 num-complex = "0.4"
+realfft = "3.4"
 once_cell = "1.19"
+symphonia = { version = "0.5", features = ["all"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+oboe = "0.6"

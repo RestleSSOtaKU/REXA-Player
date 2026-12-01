@@ -1,11 +1,11 @@
+mod capture;
 mod decoder;
 mod hrir;
 mod player;
 
 use decoder::decode_file;
 use hrir::HrirBank;
-use hrtf_core::{hrtf_engine_set_params, HrtfEngine};
-use jni::objects::{JByteArray, JClass, JFloatArray, JString};
+use jni::objects::{JByteArray, JClass, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
@@ -14,152 +14,239 @@ use std::sync::Mutex;
 
 static PLAYER: Lazy<Mutex<AndroidAudioPlayer>> = Lazy::new(|| Mutex::new(AndroidAudioPlayer::new()));
 
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_initHrirBank(
-    env: JNIEnv, _cls: JClass, bytes: JByteArray,
-) {
-    if let Ok(data) = env.convert_byte_array(bytes) {
-        if let Ok(bank) = HrirBank::from_bytes(&data) {
-            if let Ok(mut p) = PLAYER.lock() {
-                p.bank = Some(bank);
-                p.apply_hrir();
-            }
-        }
-    }
+fn jstring_to_string(env: &mut JNIEnv, value: &JString) -> Option<String> {
+    env.get_string(value).ok().map(|text| text.into())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_loadTrack(
-    mut env: JNIEnv, _cls: JClass, path: JString,
-) -> jint {
-    let path_str: String = match env.get_string(&path) {
-        Ok(s) => s.into(),
-        Err(_) => return 0,
-    };
-    let decoded = match decode_file(&path_str) {
-        Ok(d) => d,
-        Err(_) => return 0,
-    };
-    if let Ok(mut p) = PLAYER.lock() {
-        p.fs = decoded.sample_rate;
-        if let Ok(mut st) = p.state.lock() {
-            st.engine = HrtfEngine::new(decoded.sample_rate as f32, 4096, 16384);
-            st.samples = decoded.samples;
-            st.frame_pos = 0;
-            st.is_playing = true;
-            st.finished = false;
-        }
-        p.apply_hrir();
-        if let Ok(mut st) = p.state.lock() {
-            unsafe { hrtf_engine_set_params(&mut st.engine as *mut HrtfEngine, p.params); }
-        }
-        p.open_stream();
-        return decoded.sample_rate as jint;
-    }
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_setPlaying(
-    _env: JNIEnv, _cls: JClass, playing: jboolean,
-) {
-    if let Ok(p) = PLAYER.lock() {
-        if let Ok(mut st) = p.state.lock() { st.is_playing = playing != 0; }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_setDspFull(
-    _env: JNIEnv, _cls: JClass,
-    az: jfloat, el: jfloat, vol: jfloat, bass_db: jfloat, treble_db: jfloat,
-    tonal_match: jboolean, bypass: jboolean, bit_perfect: jboolean, hard_clip: jboolean,
-) {
-    if let Ok(mut p) = PLAYER.lock() {
-        let tm_new = tonal_match != 0;
-        let pos_changed = (p.azimuth - az).abs() > 0.01 || (p.elevation - el).abs() > 0.01 || (p.params.tonal_match != tm_new);
-        p.azimuth = az;
-        p.elevation = el;
-        p.params.volume = vol;
-        p.params.bass_db = bass_db;
-        p.params.treble_db = treble_db;
-        p.params.tonal_match = tonal_match != 0;
-        p.params.bypass = bypass != 0;
-        p.params.bit_perfect = bit_perfect != 0;
-        p.params.hard_clip = hard_clip != 0;
-        if pos_changed { p.apply_hrir(); }
-        if let Ok(mut st) = p.state.lock() {
-            unsafe { hrtf_engine_set_params(&mut st.engine as *mut HrtfEngine, p.params); }
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_getProgress(
-    _env: JNIEnv, _cls: JClass,
-) -> jfloat {
-    if let Ok(p) = PLAYER.lock() {
-        if let Ok(st) = p.state.lock() {
-            let total = st.samples.len() / 2;
-            if total > 0 { return st.frame_pos as f32 / total as f32; }
-        }
-    }
-    0.0
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_getDurationSec(
-    _env: JNIEnv, _cls: JClass,
-) -> jfloat {
-    if let Ok(p) = PLAYER.lock() {
-        if let Ok(st) = p.state.lock() {
-            let total = st.samples.len() / 2;
-            if p.fs > 0 { return total as f32 / p.fs as f32; }
-        }
-    }
-    0.0
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_isFinished(
-    _env: JNIEnv, _cls: JClass,
+pub extern "system" fn Java_com_rexa_player_NativeEngine_initHrirBank(
+    env: JNIEnv,
+    _cls: JClass,
+    bytes: JByteArray,
 ) -> jboolean {
-    if let Ok(p) = PLAYER.lock() {
-        if let Ok(mut st) = p.state.lock() {
-            if st.finished { st.finished = false; return 1; }
+    let data = match env.convert_byte_array(&bytes) {
+        Ok(data) => data,
+        Err(_) => return 0,
+    };
+    let bank = match HrirBank::from_bytes(&data) {
+        Ok(bank) => bank,
+        Err(error) => {
+            eprintln!("[rexa] HRIR bank rejected: {error}");
+            return 0;
         }
-    }
-    0
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_seek(
-    _env: JNIEnv, _cls: JClass, ratio: jfloat,
-) {
-    if let Ok(p) = PLAYER.lock() {
-        if let Ok(mut st) = p.state.lock() {
-            let total = st.samples.len() / 2;
-            st.frame_pos = ((ratio.clamp(0.0, 1.0) * total as f32) as usize).min(total.saturating_sub(1));
-            st.finished = false;
-            st.engine.reset_state();
+    };
+    match PLAYER.lock() {
+        Ok(mut player) => {
+            player.load_bank(bank);
+            1
         }
+        Err(_) => 0,
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_restlessotaku_huq_NativeEngine_getVizSamples(
-    env: JNIEnv, _cls: JClass, out: JFloatArray,
-) {
-    if let Ok(p) = PLAYER.lock() {
-        if let Ok(st) = p.state.lock() {
-            let len = env.get_array_length(&out).unwrap_or(0) as usize;
-            if len > 0 && !st.viz_buf.is_empty() {
-                let mut down = vec![0.0f32; len];
-                let step = (st.viz_buf.len() / len).max(1);
-                for i in 0..len {
-                    down[i] = st.viz_buf[(i * step).min(st.viz_buf.len() - 1)];
-                }
-                let _ = env.set_float_array_region(&out, 0, &down);
+pub extern "system" fn Java_com_rexa_player_NativeEngine_loadTrack(
+    mut env: JNIEnv,
+    _cls: JClass,
+    path: JString,
+) -> jint {
+    let Some(path) = jstring_to_string(&mut env, &path) else {
+        return 0;
+    };
+    let decoded = match decode_file(&path) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            eprintln!("[rexa] decode failed: {error}");
+            return 0;
+        }
+    };
+    match PLAYER.lock() {
+        Ok(mut player) => {
+            if player.load_track(decoded.samples, decoded.sample_rate) {
+                decoded.sample_rate as jint
+            } else {
+                0
             }
         }
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_setPlaying(
+    _env: JNIEnv,
+    _cls: JClass,
+    playing: jboolean,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.set_playing(playing != 0);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_setDspEnabled(
+    _env: JNIEnv,
+    _cls: JClass,
+    enabled: jboolean,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.set_dsp_enabled(enabled != 0);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_setVolume(
+    _env: JNIEnv,
+    _cls: JClass,
+    volume: jfloat,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.set_volume(volume);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_startDebugRecord(
+    mut env: JNIEnv,
+    _cls: JClass,
+    path: JString,
+) -> jboolean {
+    let Some(path) = jstring_to_string(&mut env, &path) else {
+        return 0;
+    };
+    match PLAYER.lock() {
+        Ok(mut player) => player.start_debug_record(path) as jboolean,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_stopDebugRecord(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.stop_debug_record();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_seek(
+    _env: JNIEnv,
+    _cls: JClass,
+    ratio: jfloat,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.seek(ratio);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_getProgress(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jfloat {
+    match PLAYER.lock() {
+        Ok(player) => player.progress(),
+        Err(_) => 0.0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_getDurationSec(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jfloat {
+    match PLAYER.lock() {
+        Ok(player) => player.duration_sec(),
+        Err(_) => 0.0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_consumeFinished(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jboolean {
+    match PLAYER.lock() {
+        Ok(player) if player.consume_finished() => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_getSampleRate(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jint {
+    match PLAYER.lock() {
+        Ok(player) => player.sample_rate() as jint,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_startCapture(
+    _env: JNIEnv,
+    _cls: JClass,
+    sample_rate: jint,
+) -> jboolean {
+    if sample_rate <= 0 {
+        return 0;
+    }
+    match PLAYER.lock() {
+        Ok(mut player) => {
+            if player.start_capture(sample_rate as u32) {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_stopCapture(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.stop_capture();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_pushCapturePcm(
+    env: JNIEnv,
+    _cls: JClass,
+    pcm: JShortArray,
+    frames: jint,
+) {
+    if frames <= 0 {
+        return;
+    }
+    let frames = frames as usize;
+    let available = env.get_array_length(&pcm).unwrap_or(0) as usize;
+    let frames = frames.min(available / 2);
+    if frames == 0 {
+        return;
+    }
+    let mut samples = vec![0i16; frames * 2];
+    if env.get_short_array_region(&pcm, 0, &mut samples).is_err() {
+        return;
+    }
+    if let Ok(mut player) = PLAYER.lock() {
+        player.push_capture_i16(&samples, frames);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rexa_player_NativeEngine_release(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut player) = PLAYER.lock() {
+        player.release();
     }
 }

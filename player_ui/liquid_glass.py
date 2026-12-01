@@ -1457,3 +1457,53 @@ class LavaLampOverlay(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.drawImage(self.rect(), frame)
         p.end()
+
+
+def reset_macos_window_opaque(window):
+    """Force a macOS window opaque and remove stale VisualEffect/GlassEffect views."""
+    import sys
+    if sys.platform != "darwin":
+        return
+    try:
+        # PyObjC returns real NSString class names. The previous ctypes version
+        # read -className as char*, which reads raw NSString bytes and can
+        # segfault after a few theme switches.
+        from AppKit import NSColor
+        from pyqt_liquidglass._bridge import (get_nswindow_from_widget,
+                                              get_nsview_from_widget)
+
+        ns_window = get_nswindow_from_widget(window)
+        if ns_window is None:
+            return
+        ns_window.setOpaque_(True)
+        ns_window.setBackgroundColor_(NSColor.windowBackgroundColor())
+
+        content_view = ns_window.contentView()
+        root_view = get_nsview_from_widget(window)
+        managed = [v for v in (
+            [getattr(window, "_glass_view", None)] +
+            [rec.get("view") for rec in
+             (getattr(window, "_panel_glass_views", []) or [])]
+        ) if v is not None]
+
+        def is_same(a, b):
+            if a is b:
+                return True
+            try:
+                return bool(a.isEqual_(b))
+            except Exception:
+                return False
+
+        for view in list(content_view.subviews() or []):
+            if root_view is not None and is_same(view, root_view):
+                continue
+            if any(is_same(view, other) for other in managed):
+                continue
+            try:
+                name = str(view.className() or "")
+            except Exception:
+                continue
+            if "VisualEffectView" in name or "GlassEffectView" in name:
+                view.removeFromSuperview()
+    except Exception as e:
+        print(f"Failed to reset window opacity: {e}")

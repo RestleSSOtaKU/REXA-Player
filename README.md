@@ -28,7 +28,7 @@ For prebuilt Windows (`REXA-Windows.zip`) and macOS Apple Silicon (`REXA-macOS-A
 ## Status & Platform Focus
 
 - **Desktop (Windows & macOS Apple Silicon):** Active primary targets with full feature parity and prebuilt release binaries.
-- **Android (`android_app` / `android_core`):** Early experimental prototype — currently paused and not yet in a usable state for daily listening.
+- **Android (`android_app` / `android_core`):** Active REXA crimson-midnight edition with full library, shared HRTF DSP, and limited supported-app audio capture. Debug builds install as `com.rexa.player`.
 
 ## User Interface & Theming
 

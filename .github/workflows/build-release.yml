@@ -33,6 +33,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy scipy sounddevice soundfile pyfar pyqtgraph mutagen PySide6 pyinstaller
 
+      - name: Write Last.fm keys
+        shell: pwsh
+        env:
+          LFM_API_KEY: ${{ secrets.LFM_API_KEY }}
+          LFM_API_SECRET: ${{ secrets.LFM_API_SECRET }}
+        run: |
+          if ($env:LFM_API_KEY -and $env:LFM_API_SECRET) {
+            @"
+          LFM_API_KEY = "$env:LFM_API_KEY"
+          LFM_API_SECRET = "$env:LFM_API_SECRET"
+          "@ | Set-Content -Path player_ui/lfm_keys.py -Encoding UTF8
+          } else {
+            @"
+          LFM_API_KEY = ""
+          LFM_API_SECRET = ""
+          "@ | Set-Content -Path player_ui/lfm_keys.py -Encoding UTF8
+          }
+
       - name: Download & Copy FFmpeg binaries
         shell: pwsh
         run: |
@@ -51,9 +69,8 @@ jobs:
             --add-binary "player_ui\bin\ffprobe.exe;bin" `
             --icon "player_ui\assets\icon.ico" `
             --add-data "player_ui\assets\icon.png;assets" `
-            --icon "player_ui\assets\icon.ico" `
-            --add-data "player_ui\assets\icon.png;assets" `
             --add-data "player_ui\default.sofa;." `
+            --add-data "player_ui\default_sofa.npz;." `
             --add-data "player_ui\LICENSES\liquid-glass-webgpu.LICENSE;LICENSES" `
             player_ui\main.py
           Compress-Archive -Path "dist\REXA\*" -DestinationPath "REXA-Windows.zip" -Force
@@ -95,6 +112,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy scipy sounddevice soundfile pyfar pyqtgraph mutagen PySide6 pyqt-liquidglass pyinstaller
 
+      - name: Write Last.fm keys
+        env:
+          LFM_API_KEY: ${{ secrets.LFM_API_KEY }}
+          LFM_API_SECRET: ${{ secrets.LFM_API_SECRET }}
+        run: |
+          if [ -n "$LFM_API_KEY" ] && [ -n "$LFM_API_SECRET" ]; then
+            printf 'LFM_API_KEY = "%s"\nLFM_API_SECRET = "%s"\n' "$LFM_API_KEY" "$LFM_API_SECRET" > player_ui/lfm_keys.py
+          else
+            printf 'LFM_API_KEY = ""\nLFM_API_SECRET = ""\n' > player_ui/lfm_keys.py
+          fi
+
       - name: Install & Copy FFmpeg (ARM64)
         run: |
           brew install ffmpeg
@@ -120,9 +148,8 @@ jobs:
             --add-binary "player_ui/bin/ffprobe:bin" \
             --icon "player_ui/assets/icon.icns" \
             --add-data "player_ui/assets/icon.png:assets" \
-            --icon "player_ui/assets/icon.icns" \
-            --add-data "player_ui/assets/icon.png:assets" \
-            --add-data "player_ui/default.sofa:." --add-data "player_ui/default_sofa.npz:." \
+            --add-data "player_ui/default.sofa:." \
+            --add-data "player_ui/default_sofa.npz:." \
             --add-data "player_ui/LICENSES/liquid-glass-webgpu.LICENSE:LICENSES" \
             player_ui/main.py
           /usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string 'REXA captures system audio to apply real-time binaural HRTF processing.'" "dist/REXA.app/Contents/Info.plist" 

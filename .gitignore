@@ -13,5 +13,14 @@ android_app/.gradle/
 android_app/build/
 android_app/app/build/
 android_app/app/src/main/jniLibs/
+android_app/local.properties
 *.apk
 player_ui/lfm_keys.py
+
+# Local build artifacts
+REXA-Windows/
+REXA-Windows.zip
+REXA-macOS-AppleSilicon.dmg
+# macos_tap/libhuq_tap.dylib is a build output; keep ignored unless you intentionally vendor it
+macos_tap/libhuq_tap.dylib
+REXA.spec
