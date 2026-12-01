@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build-windows:
+    if: github.ref != 'refs/tags/v0.5.5'
     runs-on: windows-latest
     steps:
       - name: Checkout code
@@ -180,4 +181,61 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: REXA ${{ github.ref_name }}
           files: REXA-macOS-AppleSilicon.dmg
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          sdkmanager "ndk;27.2.12479018"
+          cargo install cargo-ndk --locked
+
+      - name: Build Android native library
+        working-directory: android_core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cargo ndk -t arm64-v8a --link-libcxx-shared -o ../android_app/app/src/main/jniLibs build --release -p rexa_android
+          rm -f ../android_app/app/src/main/jniLibs/arm64-v8a/libhrtf_core.so
+
+      - name: Build Android debug APK
+        working-directory: android_app
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --console=plain
+
+      - name: Rename Android APK
+        run: |
+          cp android_app/app/build/outputs/apk/debug/app-debug.apk REXA-Android-arm64-v8a-debug.apk
+
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: REXA-Android-arm64-v8a-debug
+          path: REXA-Android-arm64-v8a-debug.apk
+
+      - name: Upload Android Release Asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: REXA ${{ github.ref_name }}
+          files: REXA-Android-arm64-v8a-debug.apk
 
