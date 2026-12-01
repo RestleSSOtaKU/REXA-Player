@@ -170,7 +170,7 @@ object LibraryScanner {
                         val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                         result.putIfAbsent(
                             childUri.toString(),
-                            TrackItem(childUri.toString(), name, "Unknown artist", "Unknown album", 0L, size, date),
+                            readTrack(context, childUri, name, date),
                         )
                     }
                 }
@@ -197,15 +197,7 @@ object LibraryScanner {
         if (document.isFile && isAudio(document.name)) {
             result.putIfAbsent(
                 document.uri.toString(),
-                TrackItem(
-                    document.uri.toString(),
-                    document.name ?: "Unknown track",
-                    "Unknown artist",
-                    "Unknown album",
-                    0L,
-                    document.length(),
-                    document.lastModified(),
-                ),
+                readTrack(context, document.uri, document.name ?: "Unknown track", document.lastModified()),
             )
         }
     }

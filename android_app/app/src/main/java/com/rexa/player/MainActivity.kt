@@ -329,14 +329,6 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                 store.saveTracks(merged)
                 store.saveRoots(store.loadRoots() + uri.toString())
                 message = if (found.isEmpty()) "No supported audio found in that folder" else "Added ${found.size} tracks"
-                if (found.isNotEmpty()) {
-                    scope.launch {
-                        val enriched = withContext(Dispatchers.IO) { LibraryScanner.enrichMetadata(context, found) }
-                        val byUri = enriched.associateBy { it.uriString }
-                        tracks = tracks.map { byUri[it.uriString] ?: it }
-                        store.saveTracks(tracks)
-                    }
-                }
             } catch (e: Exception) {
                 android.util.Log.e("REXA", "folder scan failed", e)
                 message = "Scan failed: ${e.message ?: e.javaClass.simpleName}"
@@ -357,14 +349,6 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                 store.saveTracks(merged)
                 store.saveRoots(store.loadRoots() + uris.map { it.toString() })
                 message = if (found.isEmpty()) "No supported audio selected" else "Added ${found.size} tracks"
-                if (found.isNotEmpty()) {
-                    scope.launch {
-                        val enriched = withContext(Dispatchers.IO) { LibraryScanner.enrichMetadata(context, found) }
-                        val byUri = enriched.associateBy { it.uriString }
-                        tracks = tracks.map { byUri[it.uriString] ?: it }
-                        store.saveTracks(tracks)
-                    }
-                }
             } catch (e: Exception) {
                 android.util.Log.e("REXA", "file scan failed", e)
                 message = "Scan failed: ${e.message ?: e.javaClass.simpleName}"
