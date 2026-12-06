@@ -104,9 +104,9 @@
 - `reset_macos_window_opaque()` now uses PyObjC `className()` instead of reading `-className` as a C string via ctypes. The old code read raw `NSString` bytes and was the intermittent segfault after several theme changes.
 - `_MacosGlassScaleFilter` also coalesces Move/Resize callbacks; rapid switches no longer queue dozens of stale backdrop-scale retries.
 
-### Release metadata (v0.5.3)
-- `player_ui/main.py` `APP_VERSION` is now `0.5.3`; `README.md` and `AGENTS.md` carry matching `v0.5.3` notes.
-- The workflow still derives release titles and artifact names from the pushed tag, so no hardcoded workflow version was changed. A local `v0.5.3` tag is enough to publish `REXA v0.5.3` once explicitly approved.
+### Release metadata (v0.6.0)
+- `player_ui/threads/_common.py` `APP_VERSION` is now `0.6.0`; Android `versionName`/`versionCode` are `0.6.0`/`6`, and `README.md`/`AGENTS.md` carry matching `v0.6.0` notes.
+- The workflow derives release titles and artifacts from the pushed tag, so a local `v0.6.0` tag is enough to publish `REXA v0.6.0` once explicitly approved. The Windows job is skipped for this tag; macOS and Android assets are published.
 - Same-version bugfix: track changes now apply background, accent, and lava together from the current cover. The old 600 ms ambient fade was removed because it left the previous hue visible in the wash while the accent/lava had already switched; static themes hid the mismatch, but the dynamic lava made it obvious. Glass 2.0 now also blends the sampled cover color into the native window **and per-card panel** tints (Dark keeps near-black luminance, Light keeps white, blend scales with Ambient Glow; cards use a weaker mix for readability) and reapplies it on cover changes; QSS stays transparent to avoid the square cut-off edge. The reapply is gated on the color actually changing so resize-driven `update_cover_art_size()` calls cannot rebuild panel glass and leave mirrored panel fragments at the window borders.
 - Same-version bugfix: `lbl_peak` reserves a fixed width and `_set_peak_readout()` elides overflow. Limiter/clipping strings no longer increase the spectrum card's minimum width and widen the window on hot tracks.
 

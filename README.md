@@ -1,67 +1,132 @@
- VIBE CODED 🖤
-
 # REXA — Reflectionless Engine for X-dimensional Audio
 
-A zero-echo, real-time **HRTF (Head-Related Transfer Function)** binaural desktop audio player powered by a native **Rust** DSP backend (`hrtf_core`) and a **Python (PySide6)** interface.
+A zero-echo, real-time **HRTF (Head-Related Transfer Function)** binaural audio player powered by a native **Rust** DSP engine (`hrtf_core`) with a **Python / PySide6** desktop app and a crimson-midnight **Android** edition.
 
-| Liquid Glass |
+| Glass 2.0 |
 | :---: |
-| ![Liquid Glass Theme](docs/preview-glass.png) |
+| ![Glass 2.0 Theme](docs/preview-glass.png) |
 
 | Classic (Dark) | Light |
 | :---: | :---: |
 | ![Classic Theme](docs/preview-classic.png) | ![Light Theme](docs/preview-light.png) |
 
-## Overview
+## Highlights
 
-- **Anechoic Engine (`hrtf_core`):** Rust-based 4-channel partitioned FFT convolution and biquad shelving.
-- **Driver-Free System Audio (`Go Live`):** User-space macOS CoreAudio Process Tap (`macos_tap/huq_tap.m`) with automatic native sample-rate locking and live adaptive `Tonal Match`.
-- **Audiophile Safety & Precision:** True-peak `-0.5 dBFS` auto-headroom limiter with live `LIM -X.X dB` gain-reduction readout, `Float (32-bit Raw)` output mode, and RME-style 2.0s Left-Click / Instant Right-Click `Bit-Perfect` unity pass-through.
-- **Python Desktop UI (`player_ui`):** Fast library scanning, `Open File`, drag-and-drop, global keyboard shortcuts, hold-to-cycle letter navigation, SOFA parsing, and real-time spectrum plotting.
-- **Adaptive Hardware Performance:** Includes hardware benchmarking and a `CPU: Full Quality / Low-End` toggle.
-- **Format Support:** Decodes FLAC, WAV, MP3, M4A, OGG, and Opus via FFmpeg.
+- **Anechoic Engine (`hrtf_core`):** zero-echo 4-channel partitioned-FFT HRIR convolution with biquad shelving, Tonal Match, and a real-time-safe callback shared by desktop and Android.
+- **Driver-free macOS system audio (`Go Live`):** user-space CoreAudio Process Tap (`macos_tap/huq_tap.m`) with native sample-rate locking and adaptive Tonal Match.
+- **Unified gain model:** one attenuate-only `track_gain = min(1, −1.0 dBFS / source_peak)` applied equally to DSP and bypass, on both platforms. Volume is post-gain, so DSP On/Off and Float/Hard Clip A/B comparisons are level-matched.
+- **Bit Perfect:** left-click ramps exactly 2.0 s to 100% before locking; right-click jumps instantly. Bit Perfect bypasses DSP, track gain, and volume for a unity pass-through.
+- **Library that scales:** album/artist grouping, ranked search, “Go to Album”, persistent cover thumbnails, and 60 FPS spectrum + compact peak scope.
+- **Formats:** FLAC, WAV, MP3, M4A, OGG, and Opus via FFmpeg.
 
-## Prebuilt Releases
+## Platform Status
 
-For prebuilt Windows (`REXA-Windows.zip`) and macOS Apple Silicon (`REXA-macOS-AppleSilicon.dmg`) binaries, visit the project repository Releases page.
+| Platform | Status | Asset |
+| --- | --- | --- |
+| **macOS Apple Silicon** | Primary target; works | `REXA-macOS-AppleSilicon.dmg` |
+| **Android arm64** | Active REXA edition; works with caveats | `REXA-Android-arm64-v8a-debug.apk` |
+| **Windows** | Build path retained, not part of the v0.6.0 release | `REXA-Windows.zip` |
 
-## Status & Platform Focus
+Downloads are on the [Releases](https://github.com/RestleSSOtaKU/REXA-Player/releases) page.
 
-- **Desktop (Windows & macOS Apple Silicon):** Active primary targets with full feature parity and prebuilt release binaries.
-- **Android (`android_app` / `android_core`):** Active REXA crimson-midnight edition with full library, shared HRTF DSP, and limited supported-app audio capture. Debug builds install as `com.rexa.player`.
+## Desktop UI
 
-## User Interface & Theming
+- **Four themes:** `Classic` (deep slate), `Light`, `Glass`, and `Glass 2.0` (native macOS `NSGlassEffectView` on the window and individual cards; Windows DWM Acrylic fallback).
+- **Glass 2.0 stages:** `Dark` and `Light` only, with per-stage Native Tint / Panel Scrim / Native Style overrides. macOS has no public blur-radius API; those sliders are best-effort native/backdrop values. Double-click `Glass Stage:` to sync the public macOS/Windows appearance signal.
+- **Layout:** default `1160×880`; the cover and top controls keep stock proportions while the library grows on taller windows. DSP panels open inside a transparent scroll area instead of squashing the cover.
+- **Ambient color:** the sampled cover color drives the background wash, accent, buttons, and lava palette in one pass. In Glass 2.0 it is blended into the native window and per-card tints, scaled by Ambient Glow.
+- **Peak scope:** compact square scope with dancing peak dots (~0.6 s linger), 0 dBFS / −0.5 dBFS / +6 dB guides, and float-vs-integer output awareness. The `Peak:` readout is peak-hold (instant up, smooth ~6 dB/s decay) so it no longer flickers; the reserved width is 224 px.
+- **Output-format awareness:** CoreAudio's active stream format is read via `player_ui/output_format.py`. Float output shows neutral headroom; an integer-only path marks the real ceiling in amber/red. `+6 dB 32f` is a display range, not a claim that the DAC accepts float.
 
-* **Four-Theme Engine (`player_ui/liquid_glass.py`):**
-  * **Classic (Dark):** Deep slate radial ambient wash (`20%` default Ambient Glow) with subtle translucent cards.
-  * **Light:** Clean daylight surface (`30%` default Ambient Glow) with perceptual HLS-balanced album accents and high-contrast spectrum curves.
-  * **Glass (Liquid Glass):** Native macOS 26 `NSGlassEffectView` / `NSVisualEffectView` refraction via `pyqt_liquidglass` (`100%` default Ambient Glow, `10%` Glass Border Rim) with a Windows 10/11 DWM Acrylic fallback (`apply_windows_glass`).
-  * **Glass 2.0:** Native glass with only two **Glass Stage** options — **Dark** (`DarkAqua` + darker native tint/scrim for panel contrast over bright wallpapers) and **Light** (`Aqua` + white tint/scrim) — soft bokeh-like backdrop diffusion, and experimental per-stage tuning. Native glass is applied to the window **and** individual cards, so panels show real material instead of just a QSS tint. Dark `Native Tint` is capped at `52`. The old material modifier selector was removed. Ambient Glow has a stronger ceiling in both glass themes. macOS has no public blur-radius API; the tuning sliders are best-effort native/backdrop values. The internal session/QSS key stays `macos27_glass`; only the visible label changed. Switching themes now clears stale native glass views and event filters, so repeated changes do not accumulate blur layers or slow the UI.
-  * Ambient lava stays dynamic with cached blob sprites composited into one small frame: `30 FPS` idle and a lighter `15 FPS` during playback. It no longer freezes on play or spends a full-window Gaussian/dither paint loop that made Classic slower than Glass 2.0.
-* **Dedicated Settings Window (`SettingsDialog` via `⚙`):**
-  * Houses **Theme** (`Classic` / `Light` / `Glass` / `Glass 2.0`), per-theme **Ambient Glow**, **Glass Stage** (`Dark` / `Light` for Glass 2.0), **Glass Border Rim**, advanced **Native Tint / Panel Scrim / Native Style** controls, and **Low-End CPU Mode**. Panel Scrim runs from 50–100% only — 50% leaves panels fully transparent and the rest of the track ramps up to a full scrim over the native glass. Glass 2.0-only controls (Stage, Native Tint, Panel Scrim, Native Style, Reset Stage Tuning) are greyed out in Classic, Light, and the original Glass; Ambient Glow and Glass Border Rim stay active where they apply. On the white Glass 2.0 stage, muted/secondary text and disabled labels use solid dark grey instead of translucent grey so tips and status text stay readable. Library rows, custom scope/peak widgets, and spectrum axes/labels/legend also follow the surface: dark text on bright themes/stages and bright text on dark ones.
-  * Full Quality starts at a sustainable **60 FPS** graph target (precise 16 ms timer); `120 FPS` is an opt-in stress target. The live readout shows achieved/target FPS in both Settings and the spectrum card. If a target is not sustained, the tooltip lists quick fixes: lower Graph FPS, disable Spectrum Gradient Fill, or enable Low-End CPU Mode.
-  * Sliders are `ResetSlider` instances—double-click any slider to snap back to that stage's stock default. Backdrop downsample is fixed at `0.50` (eased to `0.33` only in Low-End CPU Mode), so its slider was removed. Double-click **Glass Stage:** to sync `Dark` / `Light` from macOS/Windows public appearance signals. Stage appearance and per-stage tuning overrides persist in `~/.hrtf_audio_player/session.json`.
-  * Styled with a diagonal bottom-right (`10%` up) to top-left ambient gradient (`QFrame#settingsRoot`) and persisted to `~/.hrtf_audio_player/session.json`. The dialog is capped to the available screen height and scrolls its contents on short displays.
-* **Scrollable Player Layout:** The main player uses a transparent scroll area that keeps the stock proportions and hidden scrollbar until needed. The default window is `1160x880`; the cover/top controls stay at their original `820px` proportions and only the spectrum graph gets taller so the helper tip is fully visible. When you maximize or enter fullscreen, the library grows with the extra height instead of staying short at the top-left. Opening DSP controls (or Stereo scope) adds only that panel's scrollable height and jumps to the bottom instead of shrinking the cover, transport, and spectrum. Scroll back up whenever you want the artwork and other controls.
-* **Adaptive Cover Art & Marquee Typography:**
-  * Dynamically samples dominant album-art colors (`sample_ambient_rgb`) with smooth `600 ms` `QVariantAnimation` transitions.
-  * Long track titles and artist names use `MarqueeLabel` (`QSizePolicy.Ignored`) so cover art never shrinks, scrolling smoothly at 60 FPS on hover.
-  * Playlist thumbnails are lazy, cached by file/folder stamp, and loaded with four workers; rows that scroll away cancel queued work so visible covers fill more evenly. Covers decode straight to thumbnail size and share one decoded image per album, so scrolling large libraries stays fast.
-* **Cross-Platform Window & Safe Checks:**
-  * macOS: Seamless full-bleed titlebar (`apply_seamless_titlebar`) and `WindowDragFilter` (click-drag anywhere, double-click zoom, triple-click fullscreen).
-  * Windows: `windows_transparency_enabled()` checks `EnableTransparency` in the registry at startup so VMs or basic GPUs never render a black backing store in `Glass` mode.
+## Library, grouping, and covers
 
-## What's New in v0.5.3
-- **Glass 2.0 Panel Stability:** Native glass is applied to the main window and individual cards, rebuilt cleanly on every Settings open/close, and cleared on theme changes so panels no longer darken once or accumulate stale blur layers.
-- **Seamless Zoom & Fullscreen:** Double-click zoom and fullscreen exit restore the exact window size, graph height, and library height before the next paint; no stretched intermediate frame remains.
-- **Sustainable Graph Readout:** Full Quality now targets 60 FPS by default with a live achieved/target FPS badge in Settings and the spectrum card; 120 FPS stays opt-in, and the lava overlay keeps moving at 30 FPS idle / 15 FPS during playback.
-- **Cleaner Glass 2.0 UI:** The visible theme label is `Glass 2.0` (internal key unchanged), the cover lens pill stays exclusive to the original `Glass` theme, white-stage text stays readable, and Glass 2.0-only controls are greyed out where they do not apply.
-- **Smoother Library Scrolling:** Lazy cover thumbnails are cached and decoded at thumbnail size, with cancelled work for rows that scroll away, so large libraries fill evenly without rescanning tags.
-- **Ambient Colors Follow the Current Track:** Background wash, buttons/glow accent, and lava palette switch together to the new cover; no previous-track hue lingers during a fade. In Glass 2.0 the current cover hue is blended into both the native window tint and the per-card panel tint (scaled by Ambient Glow) instead of painting a square QSS gradient over the glass. Native glass is re-pushed only when the color actually changes, so resizing cannot leave stale panel-shaped fragments at the window border.
-- **Stable Peak Readout:** The spectrum card reserves one fixed width for `Peak: ...` / `LIM` / clipping states, so hot tracks that engage auto-headroom can no longer widen the player window.
+- **Grouped rows** omit the artist (the album header already shows it) and append `(feat. Guest)` only when the title does not already declare the guest.
+- **Multi-artist albums** group under one canonical album artist per folder (`Bring Me The Horizon/ AURORA` stays under `Bring Me The Horizon`), so an album is never split into several headers.
+- **Search ranks by name starts first:** artist/album/title prefixes, then word-boundary matches, then mid-word substrings. Clearing search returns to the track you picked — or the top only if you picked nothing.
+- **Right-click → Go to Album** clears search, switches to Artist • Album, and scrolls/selects the exact track under its album header.
+- **Cover cache:** thumbnails are decoded once to exact 88×88 squares and persisted in `~/.hrtf_audio_player/cover_thumbs/` (content PNGs plus path→content maps keyed by file and folder stamps). Repeat launches resolve covers with two `stat`s and a tiny PNG read — no tag parsing. Albums with no artwork get an accent-colored “no cover” tile so they are not confused with pending loads.
 
-## What's New in v0.5.2
-- **One-Click Last.fm Browser Scrobbling:** Passwordless browser OAuth flow with Pano-style dual-threshold delay sliders (*Min Track Length*, *Percentage*, and *Minutes*) and a live scrobble progress bar.
-- **Built-In In-App Auto-Updater:** Checks GitHub Releases directly from **Settings** and seamlessly updates & relaunches on both macOS and Windows.
-- **Album-Grouped Library & Cover Art Inspector:** `Artist • Album` sorting with `44×44` album cover dividers, disc/track ordering, right-click **Show in Finder / Explorer**, and **Track Properties** with a full-window + `72%` rectangular loupe cover viewer.
+## Audio Pipeline & Gain Model
+
+```
+decode → f32 stereo @ track rate
+      → DSP (HRTF + EQ + Tonal Match; linear)
+      → out *= track_gain * volume      (post-DSP, desktop and Android)
+      → Hard Clip only: clamp to ±0.94406 (−0.5 dBFS)
+      → output (PortAudio f32 / Oboe f32 / USB s16|s24|s32)
+```
+
+- `SAFE_TARGET = 0.89125` (−1.0 dBFS) on both platforms, computed from the **dry source peak**; quieter tracks play at natural level (no upward normalization).
+- The same `track_gain` is used for DSP and bypass, and for Float and Hard Clip. Volume is applied after it, so the slider means the same listening level everywhere.
+- Bit Perfect is intentionally different: raw source, no gain, no volume, DSP bypassed, locked at 100%.
+- On macOS the DAW/HAL format is `float32`; the ADI-2-class DAC still receives 32-bit integer PCM, so values above 0 dBFS cannot reach the analog output as extra headroom. The difference between Float and Hard Clip is the app's −0.5 dBFS clamp vs full-scale conversion.
+- Exports now mirror the live path: `output_makeup_gain × volume`, then the same −0.5 dBFS clamp in Hard Clip, so exported A/B files are honest.
+
+## Android Edition
+
+`android_app/` (Kotlin, Compose, `com.rexa.player`, `librexa_android.so`) is the REXA crimson-midnight edition: full library drawer, shared Rust DSP, DSP On/Off only, no graphs or DSP settings, plus limited `AudioPlaybackCapture`.
+
+- **Direct USB DAC path:** Kotlin owns the `UsbDeviceConnection` fd and interface lifetime; Rust parses descriptors, programs the UAC2 clock, and submits isochronous URBs. This bypasses Android's mixer and follows the track rate. If the DAC cannot run the exact rate, only the output stream is decimated by integer powers of two (e.g. 384k → 192k), never the DSP pipeline.
+- **Bit Perfect and USB DAC are independent.** In USB mode, Bit Perfect uses the engine-level path (volume 100% + limiter bypass) rather than the Android preferred-mixer route.
+- **Safe exit:** USB off stops the renderer, releases interfaces/connection, waits for the stale route to settle, then reopens the currently connected output (USB → Bluetooth → wired → speaker).
+- **Capture limits:** Android has no transparent system-audio tap. `AudioPlaybackCapture` requires MediaProjection consent, only captures `USAGE_MEDIA`/`USAGE_GAME`/`USAGE_UNKNOWN`, and cannot silence the source app. The UI says “Capture supported apps”, never “process all system audio”.
+- **Debug tools:** on-device USB DAC log dialog, `DebugLog`, and a non-export WAV tap of the exact post-DSP/post-limiter frames. See `docs/ANDROID_REBUILD_HANDOFF.md`.
+
+## Build From Source
+
+### Desktop (macOS)
+
+```bash
+cd hrtf_core && cargo build --release && cd ..
+python3 -m venv .venv && . .venv/bin/activate
+pip install numpy scipy sounddevice soundfile pyfar pyqtgraph mutagen PySide6 pyqt-liquidglass
+.venv/bin/python player_ui/main.py
+```
+
+The bundled `player_ui/default_sofa.npz` profile means first launch does not need to parse a SOFA file.
+
+### Android (arm64 debug)
+
+```bash
+cd android_core && \
+ANDROID_HOME=/opt/homebrew/share/android-commandlinetools \
+ANDROID_NDK_HOME=/opt/homebrew/share/android-commandlinetools/ndk/27.2.12479018 \
+cargo ndk -t arm64-v8a -o "../android_app/app/src/main/jniLibs" build --release -p rexa_android
+
+cd ../android_app && \
+JAVA_HOME=/opt/homebrew/opt/openjdk@17 \
+ANDROID_HOME=/opt/homebrew/share/android-commandlinetools \
+./gradlew :app:assembleDebug --no-daemon
+```
+
+Install with `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
+
+## Release Automation
+
+- `player_ui/threads/_common.py` `APP_VERSION` is the single in-app version string; the Android `versionName` mirrors it.
+- Pushing a `v*` tag triggers `.github/workflows/build-release.yml`. For **v0.6.0** it publishes macOS (`REXA-macOS-AppleSilicon.dmg`) and Android (`REXA-Android-arm64-v8a-debug.apk`); the Windows job is skipped for this tag.
+- Tags, pushes, and releases require explicit approval before they are sent.
+
+## What's New in v0.6.0
+
+- **Android direct USB DAC:** UAC2 clock/rate control, descriptor-driven isochronous streaming, output-only power-of-two decimation, independent Bit Perfect, safe mixer fallback, and debug log/dialog.
+- **Unified attenuate-only gain** on desktop and Android; Float/Hard Clip and DSP On/Off are level-matched at the same volume.
+- **New peak scope:** compact square, dancing peak dots, 0 dBFS / limiter / 32f guides, float-vs-integer output detection, and a stable peak-hold readout with 224 px reserved width.
+- **Library overhaul:** multi-artist albums stay together, grouped rows stop repeating the artist, featured guests are shown after the title, search ranks name starts first, closing search keeps your track focused, and **Go to Album** jumps to the album header.
+- **Cover performance:** fixed the non-square decode crash, exact 88×88 crops, persistent disk thumbnails plus path maps (near-instant relaunch), shared per-album decoding, and accent-colored “no cover” tiles.
+- **Export parity:** exports include the shared track gain and the same −0.5 dBFS Hard Clip ceiling.
+- **Version:** desktop and Android `0.6.0`.
+
+## Earlier Releases
+
+- **v0.5.5:** Android library polish, immediate track rows with background metadata enrichment.
+- **v0.5.3:** Glass 2.0 panel stability, seamless zoom/fullscreen geometry, sustainable 60 FPS graph target, cleaner light-stage text, faster cover scrolling.
+- **v0.5.2:** browser Last.fm scrobbling, in-app updater, album-grouped library, cover inspector, pre-baked HRTF profile.
+- **v0.3.8:** Android REXA edition and shared Rust DSP foundation.
+
+## Documentation
+
+- `AGENTS.md` — conventions and invariants for contributors/AI agents.
+- `docs/ARCHITECTURE.md` — module map.
+- `docs/ANDROID_REBUILD_HANDOFF.md` — Android build, USB DAC, and verification details.
+- `docs/LIQUID_GLASS_HANDOFF.md` — Glass 2.0 / native macOS glass notes.

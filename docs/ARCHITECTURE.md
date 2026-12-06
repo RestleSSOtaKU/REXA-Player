@@ -10,7 +10,7 @@ hrtf_core/     Rust cdylib DSP engine (zero-echo real-time HRIR binaural)
 player_ui/     Python PySide6 desktop app (Windows + macOS Apple Silicon)
   main.py      Entry point: MainWindow + RustDspLogFilter (~3.5k lines)
   settings_dialog.py  SettingsDialog (~625 lines)
-  scope_widgets.py    StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton (~224 lines)
+  scope_widgets.py    StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton, FullScaleScopeWidget
   widgets.py   Widget primitives (ResetSlider, SystemSync*, ClickSeekSlider, DeviceComboBox,
                RightClickPushButton, Marquee*, HoverPlotWidget) (~344 lines)
   audio_engine.py  AudioEngine + _FastSofaData/_FastSofaCoords (~745 lines)
@@ -18,12 +18,14 @@ player_ui/     Python PySide6 desktop app (Windows + macOS Apple Silicon)
                    reset_macos_window_opaque) (~1.5k lines)
   glass_lens.py    WebGPU-style GlassLensOverlay (original Glass theme only)
   dsp_bridge.py    ctypes bridge to Rust hrtf_core
+  output_format.py best-effort CoreAudio output stream format probe (float/int)
   utils/       Extracted helpers (helpers, dsp_helpers, cover_cache, resources, mac_tap, performance)
   threads/     Extracted thread modules (_common, metadata, scanner, loader, export, scrobble, updater)
   assets/      Bundled icons/images
   default_sofa.npz  Pre-baked HRTF profile (skips pyfar on first boot)
-android_app/   Kotlin Android edition (com.rexa.player)
-android_core/  Rust android_core (player/hrir/decoder/capture)
+android_app/   Kotlin Android edition (com.rexa.player; UsbDacManager, BitPerfectManager,
+               DebugLog/DebugDialog, library drawer, Compose player)
+android_core/  Rust android_core (player/hrir/decoder/capture/usb_dac)
 macos_tap/     huq_tap.m CoreAudio process tap -> libhuq_tap.dylib
 docs/          Handoff docs + this file
 ```
@@ -35,7 +37,9 @@ main.py
   ├── audio_engine.py          (AudioEngine, _FastSofaData/_FastSofaCoords)
   │     └── dsp_bridge.py      (RustDspBridge, DspParams) ──> hrtf_core/ (cdylib)
   ├── settings_dialog.py       (SettingsDialog)
-  ├── scope_widgets.py         (StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton)
+  ├── scope_widgets.py         (StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton,
+  │                             FullScaleScopeWidget)
+  ├── output_format.py         (macOS CoreAudio stream-format probe)
   ├── widgets.py               (ResetSlider, SystemSync*, ClickSeekSlider, DeviceComboBox,
   │                             RightClickPushButton, Marquee*, HoverPlotWidget)
   ├── threads/                 (MetadataRepairThread, ScannerThread, LoaderThread,
