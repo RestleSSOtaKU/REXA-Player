@@ -61,6 +61,8 @@ fun PlayerScreen(
     sampleRate: Int,
     engineReady: Boolean,
     dspEnabled: Boolean,
+    usbDacEnabled: Boolean,
+    bitPerfectEnabled: Boolean,
     captureRunning: Boolean,
 ) {
     val rate = fmtRate(sampleRate)
@@ -122,8 +124,11 @@ fun PlayerScreen(
 
             StreamInfoStrip(
                 sampleRate = rate,
+                outputInfo = NativeEngine.getOutputInfo(),
                 captureRunning = captureRunning,
                 dspEnabled = dspEnabled,
+                usbDacEnabled = usbDacEnabled,
+                bitPerfectEnabled = bitPerfectEnabled,
                 engineReady = engineReady,
                 accent = accent,
                 modifier = Modifier.fillMaxWidth(),
@@ -142,6 +147,8 @@ fun PlaybackBar(
     durationSec: Float,
     volume: Float,
     dspEnabled: Boolean,
+    usbDacEnabled: Boolean,
+    bitPerfectEnabled: Boolean,
     shuffle: Boolean,
     captureRunning: Boolean,
     accent: Color = RexaColors.Crimson,
@@ -151,6 +158,8 @@ fun PlaybackBar(
     onSeek: (Float) -> Unit,
     onVolume: (Float) -> Unit,
     onDsp: (Boolean) -> Unit,
+    onUsbDac: (Boolean) -> Unit,
+    onBitPerfect: (Boolean) -> Unit,
     onShuffle: (Boolean) -> Unit,
 ) {
     var seeking by remember { mutableStateOf(false) }
@@ -263,33 +272,39 @@ fun PlaybackBar(
         ) {
             Text(
                 text = "DSP",
-                color = RexaColors.TextPrimary,
+                color = if (bitPerfectEnabled) RexaColors.TextSecondary else RexaColors.TextPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.width(8.dp))
             Switch(
                 checked = dspEnabled,
+                enabled = !bitPerfectEnabled,
                 onCheckedChange = onDsp,
                 colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = accent,
+                    checkedThumbColor = if (bitPerfectEnabled) RexaColors.TextSecondary else Color.White,
+                    checkedTrackColor = if (bitPerfectEnabled) RexaColors.SurfaceRaised else accent,
                     uncheckedTrackColor = RexaColors.SurfaceRaised,
+                    disabledCheckedThumbColor = RexaColors.TextSecondary,
+                    disabledCheckedTrackColor = RexaColors.SurfaceRaised,
+                    disabledUncheckedThumbColor = RexaColors.TextSecondary,
+                    disabledUncheckedTrackColor = RexaColors.SurfaceRaised,
                 ),
             )
             Spacer(Modifier.width(14.dp))
-            Icon(RexaIcons.Volume, contentDescription = "Volume", tint = RexaColors.TextSecondary, modifier = Modifier.size(18.dp))
+            Icon(
+                RexaIcons.Volume,
+                contentDescription = "Volume (double-tap resets to 44%)",
+                tint = RexaColors.TextSecondary,
+                modifier = Modifier
+                    .size(18.dp)
+                    .pointerInput(Unit) { detectTapGestures(onDoubleTap = { onVolume(0.44f) }) },
+            )
             Spacer(Modifier.width(6.dp))
             Slider(
                 value = volume,
                 onValueChange = onVolume,
-                modifier = Modifier
-                    .weight(1f)
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = { onVolume(0.44f) },
-                        )
-                    },
+                modifier = Modifier.weight(1f),
                 colors = SliderDefaults.colors(
                     thumbColor = accent,
                     activeTrackColor = accent.copy(alpha = 0.9f),
@@ -301,6 +316,48 @@ fun PlaybackBar(
                 text = "${(volume * 100).toInt()}%",
                 color = RexaColors.TextSecondary,
                 fontSize = 11.sp,
+                modifier = Modifier.pointerInput(Unit) { detectTapGestures(onDoubleTap = { onVolume(0.44f) }) },
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "USB DAC",
+                color = RexaColors.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = usbDacEnabled,
+                onCheckedChange = onUsbDac,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = accent,
+                    uncheckedTrackColor = RexaColors.SurfaceRaised,
+                ),
+            )
+            Spacer(Modifier.width(14.dp))
+            Text(
+                text = "BIT-PERFECT",
+                color = RexaColors.TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = bitPerfectEnabled,
+                onCheckedChange = onBitPerfect,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = accent,
+                    uncheckedTrackColor = RexaColors.SurfaceRaised,
+                ),
             )
         }
     }

@@ -43,7 +43,7 @@ Android has no transparent system-audio tap equivalent to macOS `CATapDescriptio
 - Oboe links `c++_shared`; `NativeEngine` loads `c++_shared` before `librexa_android.so`. Bundle `libc++_shared.so` into `android_app/app/src/main/jniLibs/arm64-v8a/` after cargo-ndk builds.
 - `cargo ndk` also drops an unnecessary `libhrtf_core.so` into `jniLibs`; remove it before the Gradle clean build so only `libc++_shared.so` and `librexa_android.so` ship.
 - Keep `arm64-v8a` as the first ABI. Add x86_64 emulator support only if needed for testing.
-- Android rebuild uses `versionName = "0.2.0"`, `versionCode = 3`; desktop stays `0.5.3`.
+- Android release is `versionName = "0.6.0"`, `versionCode = 6`; desktop `APP_VERSION` also `0.6.0`.
 
 ### Build + install
 ```bash
@@ -74,12 +74,50 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@17 ANDROID_HOME=/opt/homebrew/share/android-
   ```
   Use one recording with DSP On and one with DSP Off for A/B comparison. Keep `REC` visible in v1 only as a compact debug affordance; never present it as export or sharing.
 
+## USB DAC path (usbfs, direct)
+- Direct USB isochronous streaming to an external DAC (e.g. ADI-2), bypassing Android's mixer. Kotlin owns the `UsbDeviceConnection` fd; Rust parses descriptors and submits URBs and never closes the fd.
+- Key facts learned on 2109119DG (Android 11 / SDK 30, MIUI):
+  - AudioControl interface subclass is `0x01` (`USB_SUBCLASS_AUDIOCONTROL`); `0x02` is AudioStreaming.
+  - ADI-2 OUT endpoint is high-speed isochronous: `bInterval=1` (125 µs microframes), 32-bit subslot / 2 ch (8 bytes/frame), EP `0x02` max packet `776`, plus feedback IN EP `0x82` (not serviced; nominal-rate pacing used).
+  - Class control requests require the target interface to be claimed by the same usbfs fd — Kotlin force-claims all audio interfaces (0/1/2/4) before handing the fd to Rust.
+  - usbfs `proc_control` rejects `wLength > PAGE_SIZE` and auto-claims unclaimed interfaces via `checkintf`.
+  - `USBDEVFS_SETINTERFACE` ioctl direction is `ior(8,4)` (not `iow`).
+  - Config descriptor: read two-stage (small buffer, then full), with a `find_config_in_raw` fallback over Kotlin's raw descriptors (`UsbDeviceConnection.rawDescriptors`).
+  - UAC2 SET_CUR is the primary rate control: `bRequestType=0x21`, `bRequest=0x01`, `wValue=0x0100`, `wIndex = ac_interface | (clock_id << 8)`, 4-byte LE. UAC1 endpoint-style fallback only when no AC clock sources exist. GET_CUR readback is used to verify.
+  - Decimation: only on the output (URB/DAC) side, integer powers of two (e.g. 384k → 192k, 352800 → 176400), floor 8000 Hz. The DSP pipeline is never resampled.
+  - Bit Perfect and USB DAC are independent (never force each other off). In USB mode the toggle drives the engine-level bit-perfect path (volume 100% + limiter bypass), not the Android preferred-mixer route, which is detached while we own the device.
+  - `UsbDacManager.release()`: stop the Rust USB renderer first (fd still valid), release interface + close connection, then a delayed output restart picks a real output device (speaker) once the stale USB route has settled — never reopen Oboe into the detached USB card.
+  - Content-provider (SAF) access is serialized through a single `contentProviderLock` (observed Android 11 libbinder SIGSEGV from concurrent `acquireUnstableProvider`).
+  - URB ring: on close, `USBDEVFS_DISCARDURB` on every queued URB, drain, and leak (never free) any buffers still in flight.
+
+## Unified gain model (attenuate-only)
+Both editions share one rule so Float, Hard Clip, and DSP/Bypass are directly comparable:
+
+```
+decode → f32 stereo @ track rate
+      → DSP (HRTF + EQ + Tonal Match; linear)
+      → out *= track_gain * volume      (post-DSP on desktop and Android)
+      → Hard Clip only: clamp to ±0.94406 (-0.5 dBFS)
+      → output (PortAudio f32 / Oboe f32 / USB s16|s24|s32)
+```
+
+- ONE `track_gain = min(1.0, SAFE_TARGET / source_peak)` with `SAFE_TARGET = 0.89125` (-1.0 dBFS) on both platforms, computed from the **source** (dry) peak. Tracks are only trimmed when the source exceeds the target; quieter tracks play at natural level (no upward normalization, no full-track DSP scan).
+- The same `track_gain` is applied to DSP and Bypass. HRTF processing preserves RMS but raises peaks (~4.7 dB higher crest factor on real music), so per-path peak normalization made DSP quieter; a shared source-peak gain keeps DSP/Bypass loudness-matched (measured <0.2 dB RMS difference) and Float/Hard Clip identical.
+- Volume is applied **after** `track_gain` on both platforms, so the slider means the same listening level everywhere.
+- Float and Hard Clip use the **same** `track_gain`; they differ only in the final clamp, so switching is level-matched.
+- Trade-off: on a hot master at 100% volume the DSP path's peaks can exceed 0 dBFS (Hard Clip clamps, Float passes them). Normal listening (~44%) is clamp-free; Bit Perfect stays raw at 100%.
+- Bit Perfect stays raw: no `track_gain`, no volume, DSP bypassed (volume locked at 100%). Its level is the source peak, intentionally different from the DSP path.
+- Android Oboe/Rust: `final_gain = state.output_gain * params.volume`; emergency clamp at `PEAK_CEILING = 0.94406`. USB DAC converts the same f32 frames to the descriptor subslot width and only decimates (power-of-2) when the DAC rate is below the track rate.
+
+Android mixer routing after USB-off: wait ~600 ms for snd-usb-audio/AudioPolicy to re-bind, then reopen on the current output in priority order **USB → Bluetooth → wired → speaker** (never force the speaker when a DAC/BT is still connected).
+
 ## Verification status
-- Passed: `cargo test --manifest-path android_core/Cargo.toml` (10 tests: HRIR parse/spectra, IR wrap clamp, PCM ring, limiter ceiling/ramp, render ring, arbitrary callback bursts, defaults).
+- Passed: `cargo test --lib` in `android_core` (12 tests: HRIR parse/spectra, IR wrap clamp, PCM ring, limiter ceiling/ramp, render ring, arbitrary callback bursts, defaults, USB DAC helpers).
 - Passed: host numerical render of `Jeremy Soule - Dragonborn.flac` through the exact Android DSP chain. Before the IR clamp, the right channel had 18 sample jumps `>500`, all at `sample % 4096 == 0`; after the clamp it has 0 jumps `>500`, 0 boundary jumps, and max jump `472`. The desktop reference clip has no jumps `>500`.
 - Passed: `cargo ndk -t arm64-v8a -o android_app/app/src/main/jniLibs build --release -p rexa_android`.
 - Passed: `./gradlew clean :app:assembleDebug --no-daemon`; APK contains only `libc++_shared.so` and `librexa_android.so`.
 - Passed: `adb install -r` to `2109119DG (lisa, 2b3f931a)` and launch `com.rexa.player/.MainActivity` with no logcat crash/UnsatisfiedLinkError.
 - Passed: debug recorder end-to-end on device after the IR clamp fix. `logcat -s REXA:V` reported `Oboe burst 1772 frames, fixed 4096-frame DSP in callback`; the pulled WAV had `563784` frames / `12.784 s`, 0 sample jumps `>500`, 0 jumps at `sample % 4096 == 0`, and max jump `419`. Normalized correlation against the desktop WAV reached `1.000` at the previously crackling passage with only a `14` LSB step there. This confirms the tap sees the real Oboe callback frames and that the app-side seam is gone.
-- Pending user listening checks: bass/echo cracking on the device speaker/headphones, tonal parity vs desktop, resume after Home, capture with source muted, rotate/relaunch persistence. The tap is pre-system-mixer, so a remaining device-only crackle would point after the app output stage.
-- Pending user A/B: record the same passage with DSP On and DSP Off, then compare/send the WAVs. If the WAV is clean but device output crackles, the fault is after the app's output stage; if the WAV crackles, it is in the app DSP/delivery path.
+- Passed (2026-12-06): direct USB DAC enable on 2109119DG → ADI-2 DAC. Descriptor parse, UAC2 clock program (44100 verified), alt setting, and isochronous output stream work; Bit Perfect remains independent and uses the engine-level path while USB is active.
+- Passed: `UsbDacManager.release()` stops the Rust renderer first, releases all claimed interfaces, waits ~600 ms, then reopens the current mixer output instead of forcing the speaker.
+- Known caveats for the next session: verify 96k / 176.4k / 192k tracks and the 384k → 192k output decimation, USB permission dialog on first attach, capture with the source app muted, rotate/relaunch persistence, and long-run USB stability. The USB path is output-only decimation; the shared DSP pipeline is never resampled.

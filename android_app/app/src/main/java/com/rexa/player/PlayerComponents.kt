@@ -49,11 +49,23 @@ fun fmtRate(hz: Int): String {
     return if (khz % 1f == 0f) "${khz.toInt()} kHz" else "%.1f kHz".format(khz)
 }
 
+/**
+ * Serializes content-provider (SAF) access. Android 11's ActivityThread
+ * provider cache is not safe for concurrent `acquireUnstableProvider` calls:
+ * two threads opening `content://com.android.externalstorage.documents/...` at
+ * the same time can crash inside libbinder (observed SIGSEGV in
+ * RefBase::decStrong via IActivityManager.getContentProvider). Metadata reads
+ * and cover loads run on several IO threads, so funnel them through one lock.
+ */
+internal val contentProviderLock = Any()
+
 fun loadCover(context: Context, uri: Uri, targetPx: Int): Bitmap? {
     val retriever = MediaMetadataRetriever()
     val art = try {
-        retriever.setDataSource(context, uri)
-        retriever.embeddedPicture
+        synchronized(contentProviderLock) {
+            retriever.setDataSource(context, uri)
+            retriever.embeddedPicture
+        }
     } catch (_: Exception) {
         null
     } finally {
@@ -163,14 +175,19 @@ fun coverAccent(cover: Bitmap?): Color {
 @Composable
 fun StreamInfoStrip(
     sampleRate: String,
+    outputInfo: String,
     captureRunning: Boolean,
     dspEnabled: Boolean,
+    usbDacEnabled: Boolean = false,
+    bitPerfectEnabled: Boolean = false,
     engineReady: Boolean,
     modifier: Modifier = Modifier,
     accent: Color = RexaColors.Crimson,
 ) {
-    val dspLabel = if (dspEnabled) "ANECHOIC" else "DIRECT"
-    val dspColor = if (dspEnabled) RexaColors.Success else RexaColors.TextSecondary
+    val dspActive = dspEnabled && !bitPerfectEnabled
+    val dspLabel = if (bitPerfectEnabled) "BYPASS" else if (dspEnabled) "ANECHOIC" else "DIRECT"
+    val dspColor = if (dspActive) RexaColors.Success else RexaColors.TextSecondary
+    val outShort = outputInfo.substringBefore(" burst=")
     Card(
         modifier = modifier,
         colors = CardDefaults.cardColors(containerColor = RexaColors.Surface.copy(alpha = 0.72f)),
@@ -184,7 +201,7 @@ fun StreamInfoStrip(
         ) {
             StreamMeta(label = "IN", value = if (captureRunning) "CAPTURE" else sampleRate, accent = accent)
             DotSep()
-            StreamMeta(label = "OUT", value = sampleRate, accent = accent)
+            StreamMeta(label = "OUT", value = outShort.ifBlank { sampleRate }, accent = accent)
             DotSep()
             Text(
                 text = dspLabel,
@@ -194,6 +211,28 @@ fun StreamInfoStrip(
                 letterSpacing = 0.8.sp,
                 maxLines = 1,
             )
+            if (usbDacEnabled) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "USB DAC",
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1,
+                )
+            }
+            if (bitPerfectEnabled) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "BIT-PERFECT",
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1,
+                )
+            }
             Spacer(Modifier.weight(1f))
             Box(
                 Modifier

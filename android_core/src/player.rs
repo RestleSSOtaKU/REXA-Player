@@ -1,4 +1,5 @@
 use crate::capture::PcmRing;
+use crate::usb_dac::UsbDacController;
 use crate::hrir::{
     apply_hf_extension_spectra, apply_tonal_curve, build_spectra, build_tonal_curve, clamp_spectra,
     HrirBank,
@@ -14,8 +15,8 @@ use std::time::Duration;
 #[cfg(target_os = "android")]
 use oboe::{
     AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamAsync, AudioStreamBase,
-    AudioStreamBuilder, AudioStreamSafe, DataCallbackResult, Output, PerformanceMode, SharingMode,
-    Stereo,
+    AudioStreamBuilder, AudioStreamSafe, ContentType, DataCallbackResult, Output, PerformanceMode,
+    SharingMode, Stereo, Usage,
 };
 #[cfg(target_os = "android")]
 use std::ffi::CString;
@@ -31,8 +32,8 @@ pub const BLOCK_FRAMES: usize = 4096;
 pub const FFT_SIZE: usize = 8192;
 const MAX_RENDER_FRAMES: usize = BLOCK_FRAMES * 8;
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
-const PEAK_CEILING: f32 = 0.94406; // -0.5 dBFS, same as desktop Hard Clip mode
-const TRIM_RELEASE_PER_BLOCK: f32 = 1.015;
+const PEAK_CEILING: f32 = 0.94406; // -0.5 dBFS hard cap, emergency only
+const SAFE_TARGET: f32 = 0.89125;   // -1.0 dBFS target (attenuate-only, never boost)
 
 #[cfg(target_os = "android")]
 fn rexa_log(message: &str) {
@@ -247,6 +248,7 @@ fn debug_writer_loop(
 pub struct AudioState {
     engine: HrtfEngine,
     params: DspParams,
+    sample_rate: u32,
     samples: Vec<f32>,
     frame_pos: usize,
     playing: bool,
@@ -261,12 +263,16 @@ pub struct AudioState {
     // callback's burst size while still rendering synchronously in the
     // callback (no render thread, no underrun fill).
     ready: RingBuffer,
-    trim_gain: f32,
+    output_gain: f32,
+    // Peak of post-DSP signal at input_gain=1.0, scanned once per track/load.
+    // Used to compute a fixed, clean output gain for the current track.
+    post_dsp_peak_unity: f32,
 }
 
 impl AudioState {
     fn new(sample_rate: u32) -> Self {
         let mut state = Self {
+            sample_rate,
             engine: HrtfEngine::new(sample_rate as f32, BLOCK_FRAMES, FFT_SIZE),
             params: default_params(),
             samples: Vec::new(),
@@ -279,7 +285,8 @@ impl AudioState {
             output: vec![0.0; BLOCK_FRAMES * 2],
             viz: vec![0.0; BLOCK_FRAMES],
             ready: RingBuffer::new(MAX_RENDER_FRAMES),
-            trim_gain: 1.0,
+            output_gain: 1.0,
+            post_dsp_peak_unity: 0.0,
         };
         state.push_params();
         state
@@ -292,31 +299,23 @@ impl AudioState {
         }
     }
 
-    fn apply_limiter(out: &mut [f32], trim_gain: &mut f32) {
-        let frames = out.len() / 2;
-        if frames == 0 {
-            return;
+    fn apply_static_output(out: &mut [f32], output_gain: f32) -> u32 {
+        if output_gain <= 0.0 {
+            out.fill(0.0);
+            return 0;
         }
-        let peak = out.iter().fold(0.0f32, |max, &s| max.max(s.abs()));
-
-        // Match the desktop limiter: one target per block and a linear ramp.
-        // The old running-max gain followed each new transient, which produced
-        // discrete 1-2 dB steps on high-dynamic-range material.
-        let target = if peak * *trim_gain > PEAK_CEILING {
-            PEAK_CEILING / peak.max(1e-12)
-        } else {
-            (*trim_gain * TRIM_RELEASE_PER_BLOCK).min(1.0)
-        };
-        let start = *trim_gain;
-        let inv_frames = 1.0 / frames as f32;
-        for f in 0..frames {
-            let t = f as f32 * inv_frames;
-            let gain = start + (target - start) * t;
-            for sample in out[f * 2..f * 2 + 2].iter_mut() {
-                *sample = (*sample * gain).clamp(-PEAK_CEILING, PEAK_CEILING);
+        if (output_gain - 1.0).abs() > 1e-6 {
+            for s in out.iter_mut() {
+                *s *= output_gain;
             }
         }
-        *trim_gain = target;
+        // Emergency clamp only - normal path should never hit this.
+        let mut clamped = 0u32;
+        for s in out.iter_mut() {
+            if *s > PEAK_CEILING { *s = PEAK_CEILING; clamped += 1; }
+            else if *s < -PEAK_CEILING { *s = -PEAK_CEILING; clamped += 1; }
+        }
+        clamped
     }
 
     fn clear_ready(&mut self) {
@@ -355,19 +354,27 @@ impl AudioState {
                 self.finished = true;
             }
         }
-
-        {
-            let out = &mut self.output[..frames * 2];
-            let viz = &mut self.viz[..frames];
-            self.engine
-                .process_interleaved(&self.input[..frames * 2], out, viz);
-            if !self.params.bypass {
-                Self::apply_limiter(out, &mut self.trim_gain);
-            } else {
-                self.trim_gain = 1.0;
+        // Simple clean chain:
+        // 1) full signal into DSP (float, no pre-attenuation)
+        // 2) fixed post-DSP makeup to SAFE_TARGET (-1 dBFS), no dynamics
+        // 3) user volume applied as final listening level only
+        let out = &mut self.output[..frames * 2];
+        let viz = &mut self.viz[..frames];
+        self.engine
+            .process_interleaved(&self.input[..frames * 2], out, viz);
+        if !self.params.bit_perfect {
+            let vol = self.params.volume.clamp(0.0, 1.0);
+            let final_gain = self.output_gain * vol;
+            let clamped = Self::apply_static_output(out, final_gain);
+            if clamped > 0 {
+                static CLAMP_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = CLAMP_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 30 || n % 200 == 0 {
+                    rexa_log(&format!("EMERGENCY_CLAMP samples={clamped} gain={:.4} vol={:.3} final={:.4}", self.output_gain, vol, final_gain));
+                }
             }
-            self.ready.push(&out[..frames * 2]);
         }
+        self.ready.push(&out[..frames * 2]);
         true
     }
 
@@ -391,6 +398,79 @@ impl AudioState {
         }
         self.ready.pop(dst) == total && total > 0
     }
+}
+
+
+#[cfg(target_os = "android")]
+fn usb_dac_thread(
+    state: Arc<Mutex<AudioState>>,
+    capture: Arc<Mutex<PcmRing>>,
+    usb_dac: Arc<Mutex<UsbDacController>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut frames = vec![(0.0f32, 0.0f32); 2048];
+    let mut pcm: Vec<f32> = Vec::with_capacity(2048 * 2);
+    rexa_log("usb_dac_thread: started");
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let n = frames.len();
+        let mut track_rate = 0u32;
+        let ok = {
+            let mut st = match state.lock() {
+                Ok(st) => st,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+            };
+            track_rate = st.sample_rate;
+            st.process_frames(n, &capture, &mut frames)
+        };
+        if !ok {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        // Decimate by an integer power of two if the DAC runs at a lower
+        // rate than the track (e.g. 384 kHz track -> 192 kHz DAC).
+        let dac_rate = usb_dac.lock().map(|d| d.actual_rate()).unwrap_or(0);
+        let ratio = if track_rate > 0 && dac_rate > 0 && track_rate > dac_rate {
+            (track_rate / dac_rate) as usize
+        } else {
+            1
+        };
+        let out_count = if ratio > 1 { n / ratio } else { n };
+        pcm.clear();
+        if ratio > 1 {
+            for i in 0..out_count {
+                let mut sum_l = 0.0f32;
+                let mut sum_r = 0.0f32;
+                for j in 0..ratio {
+                    let idx = i * ratio + j;
+                    if idx < n {
+                        let (l, r) = frames[idx];
+                        sum_l += l;
+                        sum_r += r;
+                    }
+                }
+                pcm.push(sum_l / ratio as f32);
+                pcm.push(sum_r / ratio as f32);
+            }
+        } else {
+            for &(l, r) in frames[..out_count].iter() {
+                pcm.push(l);
+                pcm.push(r);
+            }
+        }
+        if let Ok(mut dac) = usb_dac.lock() {
+            if let Err(e) = dac.write_pcm(&pcm) {
+                rexa_log(&format!("usb_dac_thread: write_pcm error: {e}"));
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    rexa_log("usb_dac_thread: stopped");
 }
 
 #[cfg(target_os = "android")]
@@ -434,9 +514,22 @@ pub struct AndroidAudioPlayer {
     bank: Option<HrirBank>,
     params: DspParams,
     sample_rate: u32,
+    fixed_output_gain: f32,
+    fixed_output_gain_bypass: f32,
     tonal_curve: Option<Vec<f32>>,
+    output_info_state: Arc<Mutex<String>>,
     #[cfg(target_os = "android")]
     stream: Option<AudioStreamAsync<Output, OboeCallback>>,
+    /// Explicit AAudio output device id chosen by Kotlin. 0 means "let the
+    /// system route us" (default). Set when the USB route was just detached so
+    /// Oboe cannot latch onto a stale USB device that no longer pulls data.
+    #[cfg(target_os = "android")]
+    preferred_device_id: i32,
+    usb_dac: Arc<Mutex<UsbDacController>>,
+    #[cfg(target_os = "android")]
+    usb_stop: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "android")]
+    usb_handle: Option<JoinHandle<()>>,
 }
 
 impl AndroidAudioPlayer {
@@ -453,9 +546,19 @@ impl AndroidAudioPlayer {
             bank: None,
             params: default_params(),
             sample_rate: DEFAULT_SAMPLE_RATE,
+            fixed_output_gain: 1.0,
+            fixed_output_gain_bypass: 1.0,
             tonal_curve: None,
+            output_info_state: Arc::new(Mutex::new("Shared/None".to_string())),
             #[cfg(target_os = "android")]
             stream: None,
+            #[cfg(target_os = "android")]
+            preferred_device_id: 0,
+            usb_dac: Arc::new(Mutex::new(UsbDacController::new())),
+            #[cfg(target_os = "android")]
+            usb_stop: None,
+            #[cfg(target_os = "android")]
+            usb_handle: None,
         }
     }
 
@@ -525,15 +628,40 @@ impl AndroidAudioPlayer {
         state.params = self.params;
         state.push_params();
         state.capture_open = capture;
+        state.output_gain = 1.0;
+        self.fixed_output_gain = 1.0;
+        self.fixed_output_gain_bypass = 1.0;
         if let Ok(mut current) = self.state.lock() {
             *current = state;
         }
+        // Re-program the DAC to the new track's rate if it's enabled.
+        // The DSP still runs at the track rate; the DAC is re-tuned to it
+        // (or to a power-of-2 downscale of it) so the stream stays in sync.
+        if let Ok(mut dac) = self.usb_dac.lock() {
+            if dac.is_enabled() {
+                let ok = dac.set_enabled(true, sample_rate);
+                rexa_log(&format!("reset_for_mode: usb_dac re-enabled -> {ok}"));
+            }
+        }
         self.apply_hrir(audio_ref);
+        // One attenuate-only gain from the *source* peak, applied equally to
+        // DSP and dry paths. HRTF processing preserves RMS but raises peaks,
+        // so per-path peak normalization would make DSP quieter; a shared
+        // source-peak gain keeps DSP/Bypass and Float/Hard Clip loudness-matched.
+        let source_peak = audio_ref
+            .map(|s| s.iter().fold(0.0f32, |m, &v| m.max(v.abs())))
+            .unwrap_or(0.0);
+        let fixed_out = if source_peak > 1e-6 { (SAFE_TARGET / source_peak).min(1.0) } else { 1.0 };
+        self.fixed_output_gain = fixed_out;
+        self.fixed_output_gain_bypass = fixed_out;
+        rexa_log(&format!("track source_peak={source_peak:.4} gain={fixed_out:.3} safe={SAFE_TARGET:.5}"));
         if let Some(samples) = samples {
             if let Ok(mut current) = self.state.lock() {
                 current.samples = samples;
                 current.samples_open = true;
                 current.playing = true;
+                current.output_gain = fixed_out;
+                current.post_dsp_peak_unity = source_peak;
             }
         }
         self.open_stream();
@@ -546,7 +674,7 @@ impl AndroidAudioPlayer {
             state.frame_pos = 0;
             state.engine.reset_state();
             state.clear_ready();
-            state.trim_gain = 1.0;
+            state.output_gain = 1.0;
         }
         if let Ok(mut ring) = self.capture.lock() {
             ring.clear();
@@ -567,8 +695,7 @@ impl AndroidAudioPlayer {
                     state.playing = false;
                     state.engine.reset_state();
                     state.clear_ready();
-                    state.trim_gain = 1.0;
-                } else {
+                    } else {
                     // Pressing Play after the track finished should restart it.
                     let total = state.samples.len() / 2;
                     if total > 0 && state.frame_pos >= total {
@@ -578,8 +705,7 @@ impl AndroidAudioPlayer {
                         state.clear_ready();
                     }
                     state.playing = true;
-                    state.trim_gain = 1.0;
-                }
+                    }
             }
         }
     }
@@ -592,7 +718,6 @@ impl AndroidAudioPlayer {
             let total = state.samples.len() / 2;
             state.frame_pos = ((ratio.clamp(0.0, 1.0) * total as f32) as usize).min(total);
             state.finished = false;
-            state.trim_gain = 1.0;
             state.engine.reset_state();
             state.clear_ready();
         }
@@ -641,22 +766,33 @@ impl AndroidAudioPlayer {
             state.push_params();
             state.engine.reset_state();
             state.clear_ready();
-            state.trim_gain = 1.0;
+            // Level-matched A/B: DSP and bypass use separate fixed gains,
+            // both targeting SAFE_TARGET, so toggling DSP compares effect, not loudness.
+            state.output_gain = if enabled { self.fixed_output_gain } else { self.fixed_output_gain_bypass };
         }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
         let new_volume = volume.clamp(0.0, 1.0);
-        let lowered = new_volume < self.params.volume;
         self.params.volume = new_volume;
         if let Ok(mut state) = self.state.try_lock() {
-            state.params = self.params;
-            state.push_params();
-            if lowered {
-                state.clear_ready();
-                state.trim_gain = 1.0;
-            }
+            state.params.volume = new_volume;
         }
+    }
+
+    /// Enable/disable our own bit-perfect mode (no volume scaling, no
+    /// limiter, raw post-DSP signal sent as-is). This is the fallback for
+    /// devices without the native Android 14 preferred-mixer-attributes path.
+    pub fn set_bit_perfect(&mut self, enabled: bool) {
+        self.params.bit_perfect = enabled;
+        if let Ok(mut state) = self.state.lock() {
+            state.params.bit_perfect = enabled;
+            state.push_params();
+        }
+    }
+
+    pub fn bit_perfect(&self) -> bool {
+        self.params.bit_perfect
     }
 
     pub fn effective_sample_rate(&self) -> u32 {
@@ -668,6 +804,10 @@ impl AndroidAudioPlayer {
             }
         }
         self.sample_rate
+    }
+
+    pub fn output_info(&self) -> String {
+        self.output_info_state.lock().map(|s| s.clone()).unwrap_or_else(|_| "Unknown".to_string())
     }
 
     /// Start a debug WAV tap on the exact post-DSP frames sent to Oboe.
@@ -713,6 +853,12 @@ impl AndroidAudioPlayer {
     pub fn release(&mut self) {
         self.stop_debug_record();
         self.close_stream();
+        #[cfg(target_os = "android")]
+        {
+            if let Ok(mut dac) = self.usb_dac.lock() {
+                dac.close();
+            }
+        }
         if let Ok(mut ring) = self.capture.lock() {
             ring.clear();
         }
@@ -723,6 +869,7 @@ impl AndroidAudioPlayer {
         if let Some(mut stream) = self.stream.take() {
             let _ = stream.stop();
         }
+        self.stop_usb_dac_thread();
     }
 
     #[cfg(not(target_os = "android"))]
@@ -730,37 +877,206 @@ impl AndroidAudioPlayer {
 
     #[cfg(target_os = "android")]
     fn open_stream(&mut self) {
-        let callback = OboeCallback {
-            state: self.state.clone(),
-            capture: self.capture.clone(),
-            debug: self.debug.clone(),
+        let usb_on = self.usb_dac.lock().map(|d| d.is_enabled()).unwrap_or(false);
+        if usb_on {
+            self.start_usb_dac_thread();
+            if let Ok(mut s) = self.output_info_state.lock() {
+                *s = self.usb_dac.lock().map(|d| d.status()).unwrap_or_else(|_| "USB DAC".to_string());
+            }
+            return;
+        }
+        // Clone the Arcs once so the builder closures do not borrow `self`;
+        // we need to mutate `preferred_device_id` if an explicit device id
+        // turns out to be stale.
+        let cb_state = self.state.clone();
+        let cb_capture = self.capture.clone();
+        let cb_debug = self.debug.clone();
+        let sample_rate = self.sample_rate as i32;
+        let make_callback = || OboeCallback {
+            state: cb_state.clone(),
+            capture: cb_capture.clone(),
+            debug: cb_debug.clone(),
         };
-        let builder = AudioStreamBuilder::default();
-        let result = builder
-            .set_performance_mode(PerformanceMode::None)
-            .set_sharing_mode(SharingMode::Shared)
-            .set_sample_rate(self.sample_rate as i32)
-            .set_channel_count::<Stereo>()
-            .set_format::<f32>()
-            .set_callback(callback)
-            .open_stream();
-        match result {
-            Ok(mut stream) => {
+
+        let try_open = |device_id: i32, sharing: SharingMode, perf: PerformanceMode| {
+            let mut builder = AudioStreamBuilder::default()
+                .set_performance_mode(perf)
+                .set_sharing_mode(sharing)
+                .set_usage(Usage::Media)
+                .set_content_type(ContentType::Music)
+                .set_sample_rate(sample_rate)
+                .set_channel_count::<Stereo>()
+                .set_format::<f32>();
+            if device_id > 0 {
+                builder = builder.set_device_id(device_id);
+            }
+            builder.set_callback(make_callback()).open_stream()
+        };
+
+        // Prefer cleanest path for external DACs: Exclusive first, then Shared.
+        let attempts = [
+            ("Exclusive/LowLatency", SharingMode::Exclusive, PerformanceMode::LowLatency),
+            ("Exclusive/None", SharingMode::Exclusive, PerformanceMode::None),
+            ("Shared/LowLatency", SharingMode::Shared, PerformanceMode::LowLatency),
+            ("Shared/None", SharingMode::Shared, PerformanceMode::None),
+        ];
+
+        let mut opened: Option<(String, AudioStreamAsync<Output, OboeCallback>)> = None;
+        for (label, sharing, perf) in attempts {
+            match try_open(self.preferred_device_id, sharing, perf) {
+                Ok(stream) => {
+                    opened = Some((label.to_string(), stream));
+                    break;
+                }
+                Err(err) => {
+                    rexa_log(&format!("Oboe open failed {label}: {err:?}"));
+                }
+            }
+        }
+
+        // If an explicit device id is stale (unplugged/re-added while we were
+        // detached), every attempt above fails. Drop the preference and let
+        // Android route us instead of staying silent.
+        if opened.is_none() && self.preferred_device_id > 0 {
+            rexa_log(&format!(
+                "Oboe: device {} unavailable, falling back to default route",
+                self.preferred_device_id
+            ));
+            self.preferred_device_id = 0;
+            for (label, sharing, perf) in attempts {
+                match try_open(0, sharing, perf) {
+                    Ok(stream) => {
+                        opened = Some((label.to_string(), stream));
+                        break;
+                    }
+                    Err(err) => {
+                        rexa_log(&format!("Oboe open failed {label}: {err:?}"));
+                    }
+                }
+            }
+        }
+
+        match opened {
+            Some((label, mut stream)) => {
                 let burst = stream.get_frames_per_burst().max(1) as usize;
-                rexa_log(&format!(
-                    "Oboe burst {burst} frames, fixed {BLOCK_FRAMES}-frame DSP in callback"
-                ));
+                let sr = stream.get_sample_rate();
+                let info = format!("{label}@{sr}Hz burst={burst}");
+                rexa_log(&format!("Oboe opened {info}, fixed {BLOCK_FRAMES}-frame DSP"));
+                if let Ok(mut s) = self.output_info_state.lock() { *s = info; }
                 let _ = stream.start();
                 self.stream = Some(stream);
             }
-            Err(error) => {
-                rexa_log(&format!("Oboe stream failed: {error:?}"));
+            None => {
+                if let Ok(mut s) = self.output_info_state.lock() { *s = "Open failed".to_string(); }
+                rexa_log("Oboe stream failed: no sharing/perf mode opened");
             }
         }
     }
 
     #[cfg(not(target_os = "android"))]
     fn open_stream(&mut self) {}
+
+    #[cfg(target_os = "android")]
+    fn start_usb_dac_thread(&mut self) {
+        self.stop_usb_dac_thread();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let state = self.state.clone();
+        let capture = self.capture.clone();
+        let usb_dac = self.usb_dac.clone();
+        let handle = thread::spawn(move || usb_dac_thread(state, capture, usb_dac, stop2));
+        self.usb_stop = Some(stop);
+        self.usb_handle = Some(handle);
+    }
+
+    #[cfg(target_os = "android")]
+    fn stop_usb_dac_thread(&mut self) {
+        if let Some(stop) = self.usb_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.usb_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn set_usb_dac_fd(&mut self, _fd: i32, _interface: u8, _desc: Option<Vec<u8>>) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn set_usb_dac_enabled(&mut self, _enabled: bool) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn set_usb_dac_fd(&mut self, fd: i32, interface: u8, desc: Option<Vec<u8>>) -> bool {
+        match self.usb_dac.lock() {
+            Ok(mut dac) => {
+                dac.set_fd_with_desc(fd, interface, desc);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn set_usb_dac_enabled(&mut self, enabled: bool) -> bool {
+        // Stop the render thread before touching the DAC: it must not submit a
+        // URB while we unlink/drain the ring.
+        self.stop_usb_dac_thread();
+        let ok = {
+            let mut dac = match self.usb_dac.lock() {
+                Ok(d) => d,
+                Err(_) => return false,
+            };
+            dac.set_enabled(enabled, self.sample_rate)
+        };
+        rexa_log(&format!("set_usb_dac_enabled({enabled}) -> {ok}"));
+        if !ok {
+            return false;
+        }
+        self.close_stream();
+        if enabled {
+            // USB mode bypasses Android's mixer entirely; drop any explicit
+            // device preference left over from a previous USB-off session.
+            self.preferred_device_id = 0;
+            self.open_stream();
+        }
+        true
+    }
+
+    /// Re-open the output path (Oboe). Used after the USB connection has been
+    /// fully released so Android's audio policy has dropped the detached
+    /// USB-audio route before we ask for a new stream. `device_id` is an
+    /// Android AudioDeviceInfo id (0 = system default).
+    #[cfg(target_os = "android")]
+    pub fn restart_output(&mut self, device_id: i32) {
+        self.preferred_device_id = device_id.max(0);
+        rexa_log(&format!("restart_output: device_id={}", self.preferred_device_id));
+        self.close_stream();
+        self.open_stream();
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn usb_dac_status(&self) -> String {
+        self.usb_dac.lock().map(|d| d.status()).unwrap_or_else(|_| "USB DAC: unknown".to_string())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn usb_dac_status(&self) -> String {
+        "USB DAC: not available on this platform".to_string()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn usb_dac_is_enabled(&self) -> bool {
+        self.usb_dac.lock().map(|d| d.is_enabled()).unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn usb_dac_is_enabled(&self) -> bool {
+        false
+    }
 }
 
 impl Drop for AndroidAudioPlayer {
@@ -774,6 +1090,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn synthetic_signals_no_clipping_at_100_volume() {
+        // Exercises real playback path: pre-DSP input gain, engine (no HRIR -> passthrough),
+        // post-DSP fixed output gain + safety limiter. Bypass/bit-perfect disabled.
+        let make = |kind: &str, n: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; n * 2];
+            for i in 0..n {
+                let t = i as f32 / 48_000.0;
+                let s = match kind {
+                    "sine0db" => (2.0 * std::f32::consts::PI * 997.0 * t).sin(),
+                    "sine_low" => (2.0 * std::f32::consts::PI * 60.0 * t).sin(),
+                    "square" => if (2.0 * std::f32::consts::PI * 997.0 * t).sin() >= 0.0 { 1.0 } else { -1.0 },
+                    "dc_plus_sine" => (0.9 + 0.3 * (2.0 * std::f32::consts::PI * 100.0 * t).sin()).clamp(-1.0, 1.0),
+                    "impulse_train" => if i % 128 == 0 { 1.0 } else { 0.0 },
+                    "hot_sine" => 1.2 * (2.0 * std::f32::consts::PI * 440.0 * t).sin(),
+                    "whiteish" => (i * 1103515245 + 12345) as i32 as f32 / i32::MAX as f32,
+                    _ => 0.0,
+                };
+                let s = s.clamp(-1.5, 1.5);
+                v[i * 2] = s;
+                v[i * 2 + 1] = s * 0.9;
+            }
+            v
+        };
+
+        for kind in ["sine0db","sine_low","square","dc_plus_sine","impulse_train","hot_sine","whiteish"] {
+            let samples = make(kind, 48_000);
+            let input_peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            let fixed_gain = if input_peak > 1e-6 { (SAFE_TARGET / input_peak).min(1.0) } else { 1.0 };
+            let mut st = AudioState::new(48_000);
+            st.params.volume = 1.0;
+            st.params.bypass = false;
+            st.params.bit_perfect = false;
+            st.params.hard_clip = false;
+            st.samples = samples;
+            st.samples_open = true;
+            st.playing = true;
+            st.output_gain = fixed_gain;
+            st.post_dsp_peak_unity = input_peak;
+            let mut peak = 0.0f32;
+            let mut blocks = 0;
+            let cap = Mutex::new(PcmRing::new(1024));
+            while st.playing && blocks < 200 {
+                let mut out = vec![(0.0f32,0.0f32); BLOCK_FRAMES];
+                if !st.process_frames(BLOCK_FRAMES, &cap, &mut out) { break; }
+                for (l,r) in out {
+                    peak = peak.max(l.abs()).max(r.abs());
+                }
+                blocks += 1;
+            }
+            assert!(peak <= SAFE_TARGET + 2e-3, "{kind} peak {peak} gain {fixed_gain}");
+            assert!(blocks > 0, "{kind} produced no blocks");
+            eprintln!("TEST {kind} peak={peak:.6} outg={fixed_gain:.3} in_peak={input_peak:.3}");
+        }
+    }
+
+    #[test]
     fn defaults_match_desktop_safe_dsp_path() {
         let params = default_params();
         assert!(!params.hard_clip);
@@ -783,27 +1155,21 @@ mod tests {
     }
 
     #[test]
-    fn limiter_enforces_minus_half_dbfs_ceiling() {
-        let mut state = AudioState::new(48_000);
-        let mut out = vec![1.5f32, -1.5f32, 1.2f32, -1.2f32];
-        AudioState::apply_limiter(&mut out, &mut state.trim_gain);
-        assert!(state.trim_gain < 1.0);
-        // Second block starts from the reduced trim gain and should stay at/under ceiling.
-        let mut out2 = vec![1.5f32, -1.5f32, 1.2f32, -1.2f32];
-        AudioState::apply_limiter(&mut out2, &mut state.trim_gain);
-        let peak = out2.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        assert!(peak <= PEAK_CEILING + 1e-3, "peak {peak}");
+    fn static_output_applies_gain_and_emergency_clamps() {
+        let mut out = vec![1.0f32, -1.0f32, 0.5f32, -0.5f32];
+        AudioState::apply_static_output(&mut out, SAFE_TARGET);
+        let peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!((peak - SAFE_TARGET).abs() < 1e-6, "peak {peak}");
+        let mut hot = vec![2.0f32, -2.0f32];
+        AudioState::apply_static_output(&mut hot, 1.0);
+        assert!(hot.iter().all(|s| s.abs() <= PEAK_CEILING + 1e-6));
     }
 
     #[test]
-    fn limiter_ramp_uses_one_target_per_block() {
-        let mut trim = 1.0f32;
-        let mut out = vec![0.2f32, 0.2f32, 3.0f32, 3.0f32];
-        AudioState::apply_limiter(&mut out, &mut trim);
-        assert!((trim - PEAK_CEILING / 3.0).abs() < 1e-6);
-        // The second frame keeps the ramp gain instead of jumping at the peak.
-        assert!((out[2] - out[3]).abs() < 1e-6);
-        assert!(out[2].abs() <= PEAK_CEILING + 1e-6);
+    fn emergency_clamp_only_for_unexpected_overshoot() {
+        let mut out = vec![2.0f32, -2.0f32];
+        AudioState::apply_static_output(&mut out, 1.0);
+        assert!(out.iter().all(|s| s.abs() <= PEAK_CEILING + 1e-6));
     }
 
     #[test]

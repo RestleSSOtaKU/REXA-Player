@@ -80,6 +80,12 @@ class LibraryStore(context: Context) {
     fun loadDspEnabled(): Boolean = prefs.getBoolean("dspEnabled", true)
     fun saveDspEnabled(enabled: Boolean) = prefs.edit().putBoolean("dspEnabled", enabled).apply()
 
+    fun loadUsbDacEnabled(): Boolean = prefs.getBoolean("usbDacEnabled", false)
+    fun saveUsbDacEnabled(enabled: Boolean) = prefs.edit().putBoolean("usbDacEnabled", enabled).apply()
+
+    fun loadBitPerfectEnabled(): Boolean = prefs.getBoolean("bitPerfectEnabled", false)
+    fun saveBitPerfectEnabled(enabled: Boolean) = prefs.edit().putBoolean("bitPerfectEnabled", enabled).apply()
+
     fun loadShuffle(): Boolean = prefs.getBoolean("shuffle", false)
     fun saveShuffle(enabled: Boolean) = prefs.edit().putBoolean("shuffle", enabled).apply()
 
@@ -220,20 +226,22 @@ object LibraryScanner {
             if (track.durationMs > 0L && track.artist != "Unknown artist" && track.album != "Unknown album") return@map track
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(context, track.uri)
-                val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                    ?.takeIf { it.isNotBlank() } ?: track.name
-                val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                    ?.takeIf { it.isNotBlank() } ?: track.artist
-                val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                    ?.takeIf { it.isNotBlank() } ?: track.album
-                val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLongOrNull() ?: track.durationMs
-                val cdTrack = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
-                val trackNo = cdTrack?.substringBefore('/')?.trim()?.toIntOrNull() ?: track.trackNumber
-                val discRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)
-                val discNo = discRaw?.substringBefore('/')?.trim()?.toIntOrNull() ?: track.discNumber
-                track.copy(name = title, artist = artist, album = album, durationMs = duration, trackNumber = trackNo, discNumber = discNo)
+                synchronized(contentProviderLock) {
+                    retriever.setDataSource(context, track.uri)
+                    val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                        ?.takeIf { it.isNotBlank() } ?: track.name
+                    val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                        ?.takeIf { it.isNotBlank() } ?: track.artist
+                    val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                        ?.takeIf { it.isNotBlank() } ?: track.album
+                    val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: track.durationMs
+                    val cdTrack = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
+                    val trackNo = cdTrack?.substringBefore('/')?.trim()?.toIntOrNull() ?: track.trackNumber
+                    val discRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)
+                    val discNo = discRaw?.substringBefore('/')?.trim()?.toIntOrNull() ?: track.discNumber
+                    track.copy(name = title, artist = artist, album = album, durationMs = duration, trackNumber = trackNo, discNumber = discNo)
+                }
             } catch (_: Exception) {
                 track
             } finally {
@@ -252,29 +260,33 @@ object LibraryScanner {
         var discNumber = 0
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(context, uri)
-            title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                ?.takeIf { it.isNotBlank() } ?: title
-            artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                ?.takeIf { it.isNotBlank() } ?: "Unknown artist"
-            album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                ?.takeIf { it.isNotBlank() } ?: "Unknown album"
-            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-            val cdTrack = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
-            trackNumber = cdTrack?.substringBefore('/')?.trim()?.toIntOrNull() ?: 0
-            val discRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)
-            discNumber = discRaw?.substringBefore('/')?.trim()?.toIntOrNull() ?: 0
+            synchronized(contentProviderLock) {
+                retriever.setDataSource(context, uri)
+                title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                    ?.takeIf { it.isNotBlank() } ?: title
+                artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    ?.takeIf { it.isNotBlank() } ?: "Unknown artist"
+                album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                    ?.takeIf { it.isNotBlank() } ?: "Unknown album"
+                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+                val cdTrack = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
+                trackNumber = cdTrack?.substringBefore('/')?.trim()?.toIntOrNull() ?: 0
+                val discRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)
+                discNumber = discRaw?.substringBefore('/')?.trim()?.toIntOrNull() ?: 0
+            }
         } catch (_: Exception) {
         } finally {
             runCatching { retriever.release() }
         }
 
         try {
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (cursor.moveToFirst()) {
-                    if (sizeIndex >= 0) sizeBytes = cursor.getLong(sizeIndex)
+            synchronized(contentProviderLock) {
+                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (cursor.moveToFirst()) {
+                        if (sizeIndex >= 0) sizeBytes = cursor.getLong(sizeIndex)
+                    }
                 }
             }
         } catch (_: Exception) {

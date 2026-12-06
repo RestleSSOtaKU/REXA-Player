@@ -4,7 +4,11 @@ package com.rexa.player
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbManager
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.projection.MediaProjectionManager
@@ -92,11 +96,26 @@ enum class LibraryDensity(val label: String, val rowFontSp: Float, val subFontSp
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: LibraryStore
+    private val usbPermissionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+            DebugLog.event("usb_dac", "permission broadcast granted=$granted")
+            UsbDacManager.onPermissionResult?.invoke(granted)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         store = LibraryStore(this)
+        DebugLog.init(this, enable = true)
+        DebugLog.file()?.let { NativeEngine.setDebugLogPath(it.absolutePath) }
+        DebugLog.event("lifecycle", "MainActivity.onCreate")
+        registerReceiver(
+            usbPermissionReceiver,
+            IntentFilter(UsbDacManager.ACTION_USB_PERMISSION),
+            Context.RECEIVER_NOT_EXPORTED
+        )
         setContent {
             val themeAccent = androidx.compose.runtime.mutableStateOf(RexaColors.Crimson)
             RexaTheme(accent = themeAccent.value) {
@@ -106,6 +125,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        DebugLog.event("lifecycle", "MainActivity.onDestroy")
+        runCatching { unregisterReceiver(usbPermissionReceiver) }
+        UsbDacManager.onPermissionResult = null
+        BitPerfectManager.clear(this)
+        NativeEngine.setBitPerfect(false)
+        UsbDacManager.release()
         NativeEngine.stopDebugRecord()
         super.onDestroy()
     }
@@ -132,6 +157,12 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
 
     var dspEnabled by rememberSaveable { mutableStateOf(store.loadDspEnabled()) }
     var volume by rememberSaveable { mutableFloatStateOf(store.loadVolume()) }
+    var savedVolumeForBitPerfect by remember { mutableStateOf<Float?>(null) }
+    var pendingUsbDacPermission by remember { mutableStateOf(false) }
+    // USB DAC is never restored across launches: auto-enabling it on startup
+    // would pop the permission dialog even though the user never toggled it.
+    var usbDacEnabled by remember { mutableStateOf(false) }
+    var bitPerfectEnabled by rememberSaveable { mutableStateOf(store.loadBitPerfectEnabled()) }
     var search by rememberSaveable { mutableStateOf(store.loadSearch()) }
     val sortModeName = SortMode.ARTIST_ALBUM.name
     var shuffle by rememberSaveable { mutableStateOf(store.loadShuffle()) }
@@ -145,6 +176,8 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
     var pendingResumeSec by remember { mutableFloatStateOf(store.loadLastPositionSec()) }
 
     var showCaptureDialog by remember { mutableStateOf(false) }
+    var showDebugDialog by remember { mutableStateOf(false) }
+    var debugLogging by remember { mutableStateOf(DebugLog.isEnabled()) }
     val captureRunning by CaptureService.running.collectAsState()
     val captureSupported = Build.VERSION.SDK_INT >= 29
     var debugRecording by remember { mutableStateOf(false) }
@@ -189,9 +222,74 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
         NativeEngine.setDspEnabled(dspEnabled)
         store.saveDspEnabled(dspEnabled)
     }
+    LaunchedEffect(usbDacEnabled) {
+        DebugLog.event("usb_dac", "toggle enabled=$usbDacEnabled")
+        if (usbDacEnabled) {
+            when (val result = UsbDacManager.enable(context)) {
+                is UsbDacManager.EnableResult.Success -> {
+                    DebugLog.event("usb_dac", "enable ok status=${NativeEngine.getUsbDacStatus()}")
+                }
+                is UsbDacManager.EnableResult.NeedsPermission -> {
+                    DebugLog.event("usb_dac", "permission needed — requesting")
+                    pendingUsbDacPermission = true
+                    usbDacEnabled = false
+                }
+                is UsbDacManager.EnableResult.Failed -> {
+                    DebugLog.event("usb_dac", "enable FAILED: ${result.reason}")
+                    usbDacEnabled = false
+                    message = result.reason
+                }
+            }
+        } else {
+            UsbDacManager.release()
+        }
+    }
+    LaunchedEffect(bitPerfectEnabled, usbDacEnabled) {
+        // USB DAC mode writes raw PCM straight to the DAC, so Android's
+        // preferred-mixer bit-perfect route does not apply (the framework
+        // device is detached while we own it). Use the engine-level
+        // bit-perfect path there instead of forcing the toggle off.
+        val nativeSupported = BitPerfectManager.isSupported() && !usbDacEnabled
+        DebugLog.event("bit_perfect", "toggle enabled=$bitPerfectEnabled nativeSupported=$nativeSupported usb=$usbDacEnabled")
+        val ok = if (nativeSupported) {
+            val okNative = BitPerfectManager.setBitPerfect(context, bitPerfectEnabled, if (sampleRate > 0) sampleRate else 48000)
+            DebugLog.event("bit_perfect", "native setBitPerfect -> $okNative")
+            okNative
+        } else {
+            // Fallback: our own bit-perfect mode (volume ramp to 100%, bypass
+            // limiter, raw post-DSP output). Volume is saved/restored so the
+            // user's listening level is preserved when toggling off.
+            if (bitPerfectEnabled) {
+                // Keep the original listening level once — the effect re-fires
+                // on USB DAC toggles, and we must not overwrite the saved
+                // volume with the temporary 100%.
+                if (savedVolumeForBitPerfect == null) savedVolumeForBitPerfect = volume
+                volume = 1.0f
+            } else if (savedVolumeForBitPerfect != null) {
+                volume = savedVolumeForBitPerfect!!
+                savedVolumeForBitPerfect = null
+            }
+            NativeEngine.setBitPerfect(bitPerfectEnabled)
+            val okFallback = NativeEngine.isBitPerfect()
+            DebugLog.event("bit_perfect", "fallback setBitPerfect -> $okFallback")
+            okFallback
+        }
+        DebugLog.event("bit_perfect", "result ok=$ok enabled=$bitPerfectEnabled")
+        if (!ok && bitPerfectEnabled) {
+            bitPerfectEnabled = false
+            if (!nativeSupported) {
+                savedVolumeForBitPerfect?.let { volume = it; savedVolumeForBitPerfect = null }
+                NativeEngine.setBitPerfect(false)
+            }
+            message = "Bit-perfect unavailable on this device"
+        }
+        store.saveBitPerfectEnabled(bitPerfectEnabled)
+    }
     LaunchedEffect(volume) {
         NativeEngine.setVolume(volume)
-        store.saveVolume(volume)
+        // Don't persist the temporary 100% bit-perfect volume; the real
+        // listening level is restored on disable.
+        if (savedVolumeForBitPerfect == null) store.saveVolume(volume)
     }
     LaunchedEffect(shuffle) { store.saveShuffle(shuffle) }
     LaunchedEffect(search) { store.saveSearch(search) }
@@ -201,6 +299,20 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
             snackbar.showSnackbar(it)
             message = null
         }
+    }
+
+    fun enableUsbDac(on: Boolean) {
+        // USB DAC and bit-perfect are independent: the direct USB path is
+        // inherently bit-perfect, and the fallback (volume 100% + limiter
+        // bypass) still applies to the samples we hand the DAC.
+        usbDacEnabled = on
+    }
+
+    fun enableBitPerfect(on: Boolean) {
+        if (!on) {
+            BitPerfectManager.clear(context)
+        }
+        bitPerfectEnabled = on
     }
 
     fun currentIndex(): Int = tracks.indexOfFirst { it.uriString == current?.uriString }
@@ -219,15 +331,19 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
             isPlaying = false
             pendingResumeSec = resumeSec
             store.saveLastUri(track.uriString)
+            message = "Calculating safe gain…"
             val path = withContext(Dispatchers.IO) {
                 val cache = File(context.cacheDir, "active_track")
-                context.contentResolver.openInputStream(track.uri)?.use { input ->
-                    cache.outputStream().use { output -> input.copyTo(output) }
+                synchronized(contentProviderLock) {
+                    context.contentResolver.openInputStream(track.uri)?.use { input ->
+                        cache.outputStream().use { output -> input.copyTo(output) }
+                    }
                 }
                 cache.absolutePath
             }
             val sr = withContext(Dispatchers.IO) { NativeEngine.loadTrack(path) }
             if (sr <= 0) {
+                DebugLog.event("playback", "decode failed: ${track.name} uri=${track.uriString}")
                 message = "Could not decode ${track.name}"
                 return@launch
             }
@@ -242,6 +358,8 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
             NativeEngine.setDspEnabled(dspEnabled)
             NativeEngine.setPlaying(autoplay)
             isPlaying = autoplay
+            if (message == "Calculating safe gain…") message = null
+            DebugLog.event("playback", "play uri=${track.uriString} sr=$sr dur=${durationSec}s autoplay=$autoplay resume=$resumeSec")
             if (!autoplay) savePlaybackState()
         }
     }
@@ -282,10 +400,31 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
         playTrack(track, resumeSec = pendingResumeSec, autoplay = false)
     }
 
-    DisposableEffect(lifecycleOwner, current?.uriString, progress, durationSec) {
+    DisposableEffect(Unit) {
+        UsbDacManager.onPermissionResult = { _granted ->
+            pendingUsbDacPermission = false
+            val dev = UsbDacManager.findAudioDevice(context)
+            val granted = dev != null && UsbDacManager.hasPermission(context, dev)
+            DebugLog.event("usb_dac", "permission verified hasPermission=$granted")
+            if (granted) {
+                DebugLog.event("usb_dac", "permission granted — enabling")
+                usbDacEnabled = true
+            } else {
+                DebugLog.event("usb_dac", "permission denied")
+                usbDacEnabled = false
+                message = "USB permission denied"
+            }
+        }
+        onDispose { UsbDacManager.onPermissionResult = null }
+    }
+
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                DebugLog.event("lifecycle", "event=$event playing=$isPlaying capture=$captureRunning uri=${current?.uriString}")
                 savePlaybackState()
+            } else if (event == Lifecycle.Event.ON_START || event == Lifecycle.Event.ON_RESUME) {
+                DebugLog.event("lifecycle", "event=$event")
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -375,11 +514,13 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            DebugLog.event("capture", "consent granted, starting capture sr=${if (sampleRate > 0) sampleRate else 48_000}")
             CaptureService.start(context, result.data!!, if (sampleRate > 0) sampleRate else 48_000)
             isPlaying = false
             NativeEngine.setPlaying(false)
             message = "Capturing supported apps. Mute the source app to avoid double audio."
         } else {
+            DebugLog.event("capture", "consent cancelled result=${result.resultCode}")
             message = "Capture consent cancelled"
         }
     }
@@ -466,6 +607,18 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
         )
     }
 
+    if (showDebugDialog && DebugLog.allowed()) {
+        DebugDialog(
+            accent = accent,
+            enabled = debugLogging,
+            logFile = DebugLog.file()?.absolutePath,
+            onEnabled = { on -> debugLogging = on; DebugLog.setEnabled(on, context) },
+            onMark = { label -> DebugLog.mark(label); message = "Marked: $label" },
+            onExport = { DebugLog.exportText() },
+            onDismiss = { showDebugDialog = false },
+        )
+    }
+
     fun rescanLibrary() {
         scope.launch {
             val roots = store.loadRoots().map { android.net.Uri.parse(it) }
@@ -509,7 +662,6 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
     }
 
     val drawerOffset = remember { Animatable(-1f) } // -1 closed, 0 open
-    val density = LocalDensity.current
     val scope2 = rememberCoroutineScope()
     BackHandler(enabled = drawerOffset.value > -0.99f) {
         scope2.launch { drawerOffset.animateTo(-1f, tween(180)) }
@@ -519,22 +671,22 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
         Modifier
             .fillMaxSize()
             .pointerInput(Unit) {
+                val bottomBarGuard = with(density) { 190.dp.toPx() }
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     if (drawerOffset.value > -0.99f) return@awaitEachGesture
-                    if (down.position.x > size.width * 0.75f) return@awaitEachGesture
+                    if (down.position.y > size.height - bottomBarGuard) return@awaitEachGesture
                     val tracker = VelocityTracker()
                     tracker.addPosition(down.uptimeMillis, down.position)
                     var dragging = false
                     var totalDx = 0f
-                    val startX = down.position.x
                     horizontalDrag(down.id) { change ->
                         val dx = change.positionChange().x
                         val dy = change.positionChange().y
                         totalDx += dx
                         if (!dragging) {
                             if (abs(dx) < abs(dy) && abs(dy) > 6f) return@horizontalDrag
-                            if (dx > 2f) dragging = true else return@horizontalDrag
+                            if (dx > 8f) dragging = true else return@horizontalDrag
                         }
                         tracker.addPosition(change.uptimeMillis, change.position)
                         val w = size.width.toFloat().coerceAtLeast(1f)
@@ -543,8 +695,7 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                     }
                     if (dragging) {
                         val velocity = tracker.calculateVelocity().x
-                        val moved = (down.position.x + totalDx - startX)
-                        val open = velocity > 100f || drawerOffset.value > -0.75f || moved > size.width * 0.05f
+                        val open = velocity > 100f || drawerOffset.value > -0.75f || totalDx > size.width * 0.05f
                         scope2.launch { drawerOffset.animateTo(if (open) 0f else -1f, tween(if (open) 160 else 130)) }
                     }
                 }
@@ -587,6 +738,16 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                         }
                     },
                     actions = {
+                        if (DebugLog.allowed()) {
+                            TextButton(onClick = { DebugLog.mark("ui tap"); showDebugDialog = true }) {
+                                Text(
+                                    text = "DBG",
+                                    color = if (debugLogging) accent else RexaColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
                         TextButton(onClick = { toggleDebugRecord() }) {
                             Text(
                                 text = if (debugRecording) "REC ●" else "REC",
@@ -621,6 +782,8 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                     durationSec = durationSec,
                     volume = volume,
                     dspEnabled = dspEnabled,
+                    usbDacEnabled = usbDacEnabled,
+                    bitPerfectEnabled = bitPerfectEnabled,
                     shuffle = shuffle,
                     captureRunning = captureRunning,
                     accent = accent,
@@ -643,6 +806,8 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                     },
                     onVolume = { volume = it },
                     onDsp = { dspEnabled = it },
+                    onUsbDac = { enableUsbDac(it) },
+                    onBitPerfect = { enableBitPerfect(it) },
                     onShuffle = { shuffle = it },
                 )
             },
@@ -656,12 +821,14 @@ fun RexaApp(store: LibraryStore, onAccentChanged: (Color) -> Unit = {}) {
                 sampleRate = sampleRate,
                 engineReady = engineReady,
                 dspEnabled = dspEnabled,
+                usbDacEnabled = usbDacEnabled,
+                bitPerfectEnabled = bitPerfectEnabled,
                 captureRunning = captureRunning,
             )
         }
 
         val drawerVisible = drawerOffset.value > -0.999f
-        val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.roundToPx() }
+        val screenWidthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.roundToPx() }
         // Always composed to avoid first-open composition lag; offscreen when closed.
         Box(Modifier.fillMaxSize()) {
             Box(
