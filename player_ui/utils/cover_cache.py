@@ -21,8 +21,12 @@ _COVER_IMAGE_CACHE = OrderedDict()   # image path -> (size, mtime_ns, bytes)
 _COVER_FOLDER_CACHE = OrderedDict()  # folder -> (dir_mtime_ns, chosen image path or None)
 
 _MINI_THUMB_SIZE = 88
-_MINI_THUMB_CACHE_LIMIT = 768
+_MINI_THUMB_CACHE_LIMIT = 1024
 _MINI_THUMB_CACHE = OrderedDict()    # cover bytes digest -> 88x88 QImage
+_MINI_THUMB_DISK_VERSION = "2"
+_PATH_THUMB_DISK_VERSION = "1"
+_MINI_THUMB_DISK_DIR = os.path.join(
+    os.path.expanduser("~"), ".hrtf_audio_player", "cover_thumbs")
 
 
 def _thumb_cache_get(key):
@@ -51,50 +55,182 @@ def _thumb_cache_set(key, img):
         _MINI_THUMB_CACHE[key] = QImage(img)
 
 
+def _content_key(raw):
+    return hashlib.blake2b(raw + b"|" + _MINI_THUMB_DISK_VERSION.encode(),
+                           digest_size=16).digest()
+
+
+def _thumb_disk_path(key_hex):
+    return os.path.join(_MINI_THUMB_DISK_DIR, key_hex[:2], key_hex + ".png")
+
+
+def _thumb_disk_get(key_hex):
+    """Load a previously decoded thumbnail from disk (cheap small PNG)."""
+    path = _thumb_disk_path(key_hex)
+    try:
+        if not os.path.exists(path):
+            return None
+        from PySide6.QtGui import QImage
+        img = QImage(path)
+        if img.isNull() or img.width() != _MINI_THUMB_SIZE or img.height() != _MINI_THUMB_SIZE:
+            return None
+        return img
+    except Exception:
+        return None
+
+
+def _thumb_disk_set(key_hex, img):
+    """Persist a thumbnail so the next launch skips tag reading and decoding."""
+    path = _thumb_disk_path(key_hex)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if img.save(tmp, "PNG"):
+            os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _square_thumb(img):
+    """Center-crop to an exact square so rows never stretch the art."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    if img is None or img.isNull():
+        return None
+    size = _MINI_THUMB_SIZE
+    if img.width() == size and img.height() == size:
+        return img
+    scaled = img.scaled(size, size, Qt.KeepAspectRatioByExpanding,
+                        Qt.SmoothTransformation)
+    if scaled.isNull():
+        return None
+    x = max(0, (scaled.width() - size) // 2)
+    y = max(0, (scaled.height() - size) // 2)
+    return scaled.copy(x, y, size, size)
+
+
 def _decode_mini_thumb(raw):
-    """Decode cover bytes straight to an 88x88 thumbnail, cached by content."""
+    """Decode cover bytes straight to an 88x88 thumbnail.
+
+    Lookup order is memory -> disk -> decode.  The disk tier makes repeat
+    launches nearly free: no tag parsing and no 4 MB artwork decode, just an
+    ~10 KB PNG per album.
+    """
     if not raw:
         return None
     from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
     from PySide6.QtGui import QImage, QImageReader
 
-    key = hashlib.blake2b(raw, digest_size=16).digest()
-    cached = _thumb_cache_get(key)
+    digest = _content_key(raw)
+    key_hex = digest.hex()
+    cached = _thumb_cache_get(digest)
     if cached is not None and not cached.isNull():
         return cached
 
+    disk = _thumb_disk_get(key_hex)
+    if disk is not None and not disk.isNull():
+        _thumb_cache_set(digest, disk)
+        return disk
+
+    size = _MINI_THUMB_SIZE
     data = QByteArray(raw)  # keep the buffer alive for the whole decode
     buf = QBuffer(data)
     buf.open(QIODevice.ReadOnly)
     reader = QImageReader(buf)
     original = reader.size()
     if original.isValid() and original.width() > 0 and original.height() > 0:
-        if original.width() >= original.height():
-            target = QSize(
-                _MINI_THUMB_SIZE,
-                max(1, int(round(_MINI_THUMB_SIZE * original.height() / original.width()))),
-            )
+        # Scale the shorter side to 88 and let the longer side overflow, then
+        # center-crop. This never upscales and never distorts the aspect.
+        ow, oh = original.width(), original.height()
+        if ow >= oh:
+            target = QSize(max(size, int(round(size * ow / oh))), size)
         else:
-            target = QSize(
-                max(1, int(round(_MINI_THUMB_SIZE * original.width() / original.height()))),
-                _MINI_THUMB_SIZE,
-            )
+            target = QSize(size, max(size, int(round(size * oh / ow))))
     else:
-        target = QSize(_MINI_THUMB_SIZE, _MINI_THUMB_SIZE)
+        target = QSize(size, size)
     reader.setScaledSize(target)
     img = reader.read()
     if img.isNull():
         src = QImage()
         if src.loadFromData(raw) and not src.isNull():
-            img = src.scaled(_MINI_THUMB_SIZE, _MINI_THUMB_SIZE,
-                             Qt.KeepAspectRatioByExpanding, Qt.FastTransformation)
-    elif img.size() != QSize(_MINI_THUMB_SIZE, _MINI_THUMB_SIZE):
-        img = img.scaled(_MINI_THUMB_SIZE, _MINI_THUMB_SIZE,
-                         Qt.KeepAspectRatioByExpanding, Qt.FastTransformation)
-    if not img.isNull():
-        _thumb_cache_set(key, img)
+            img = src
+    img = _square_thumb(img)
+    if img is not None and not img.isNull():
+        _thumb_cache_set(digest, img)
+        _thumb_disk_set(key_hex, img)
         return img
     return None
+
+
+def _path_map_path(key_hex):
+    return os.path.join(_MINI_THUMB_DISK_DIR, "paths", key_hex[:2],
+                        key_hex + ".txt")
+
+
+def _mini_thumb_for_path(path):
+    """Fast path-aware thumbnail lookup.
+
+    The content thumbnail still needs the raw tag bytes, which means parsing
+    every audio file on every launch. This node keeps a tiny mapping from
+    (absolute path, file stamp, folder mtime) -> content digest, so an
+    unchanged library resolves a cover with two stats and one ~10 KB PNG read,
+    with no mutagen parse at all.
+    """
+    if not path:
+        return None
+    try:
+        abs_path = os.path.abspath(path)
+        st = os.stat(abs_path)
+        folder = os.path.dirname(abs_path)
+        fst = os.stat(folder)
+    except OSError:
+        return None
+
+    sig = (f"{abs_path}|{st.st_size}|{st.st_mtime_ns}|"
+           f"{fst.st_mtime_ns}|{_PATH_THUMB_DISK_VERSION}")
+    map_key = hashlib.blake2b(sig.encode("utf-8"), digest_size=16).hexdigest()
+    map_path = _path_map_path(map_key)
+
+    content_hex = None
+    try:
+        with open(map_path, "r", encoding="ascii") as f:
+            content_hex = f.read().strip() or None
+    except OSError:
+        content_hex = None
+
+    if content_hex:
+        try:
+            digest = bytes.fromhex(content_hex)
+        except ValueError:
+            digest = None
+        if digest is not None:
+            cached = _thumb_cache_get(digest)
+            if cached is not None and not cached.isNull():
+                return cached
+            disk = _thumb_disk_get(content_hex)
+            if disk is not None and not disk.isNull():
+                _thumb_cache_set(digest, disk)
+                return disk
+
+    raw = _extract_cover_bytes(path)
+    img = _decode_mini_thumb(raw) if raw else None
+    if img is not None and not img.isNull():
+        content_hex = _content_key(raw).hex()
+        tmp = f"{map_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(map_path), exist_ok=True)
+            with open(tmp, "w", encoding="ascii") as f:
+                f.write(content_hex)
+            os.replace(tmp, map_path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return img
 
 
 def _cover_stamp(path):

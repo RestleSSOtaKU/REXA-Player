@@ -154,12 +154,8 @@ impl HrtfEngine {
         }
         if self.params.bypass || !self.has_hrir || frames > self.block_size {
             for f in 0..frames {
-                let mut l = input[f * 2] * self.params.volume;
-                let mut r = input[f * 2 + 1] * self.params.volume;
-                if self.params.hard_clip {
-                    l = l.clamp(-1.0, 1.0);
-                    r = r.clamp(-1.0, 1.0);
-                }
+                let l = input[f * 2];
+                let r = input[f * 2 + 1];
                 output[f * 2] = l;
                 output[f * 2 + 1] = r;
                 hrir_l_viz[f] = l;
@@ -210,14 +206,6 @@ impl HrtfEngine {
             if self.params.treble_db != 0.0 {
                 l = self.treble_l.process_sample(l);
                 r = self.treble_r.process_sample(r);
-            }
-
-            l *= self.params.volume;
-            r *= self.params.volume;
-
-            if self.params.hard_clip {
-                l = l.clamp(-1.0, 1.0);
-                r = r.clamp(-1.0, 1.0);
             }
 
             output[f * 2] = l;

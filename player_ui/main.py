@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 import subprocess
 import json
 import time
@@ -40,6 +41,7 @@ from utils import (
     _fast_uniform_filter1d,
     _fast_firwin2,
     _decode_mini_thumb,
+    _mini_thumb_for_path,
     _extract_cover_bytes,
     _get_mac_tap,
     get_binary_path,
@@ -80,7 +82,7 @@ logging.getLogger().addFilter(RustDspLogFilter())
 from audio_engine import (_FastSofaData, _FastSofaCoords, AudioEngine)
 from PySide6.QtWidgets import QDialog, QGridLayout, QFrame, QProgressBar
 
-from scope_widgets import StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton
+from scope_widgets import StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton, FullScaleScopeWidget
 from settings_dialog import SettingsDialog
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -115,6 +117,9 @@ class MainWindow(QMainWindow):
         self.library_tracks = []
         self.custom_tracks = []
         self.current_track_index = -1
+        self._search_filter = ""
+        self._last_user_track_path = None
+        self._focus_after_sort = None
         self.shuffle_enabled = False
         self._raw_cover_pixmap = None
 
@@ -742,6 +747,7 @@ class MainWindow(QMainWindow):
 
         self.list_widget = MarqueeListWidget()
         self.list_widget.itemDoubleClicked.connect(self.play_selected_item)
+        self.list_widget.itemClicked.connect(self._on_list_item_clicked)
         self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._show_playlist_context_menu)
         self.list_widget.setDragDropMode(QListWidget.NoDragDrop if (hasattr(self, 'combo_group') and self.combo_group.currentIndex() in (3, 4)) else QListWidget.InternalMove)
@@ -923,19 +929,25 @@ class MainWindow(QMainWindow):
         spec_layout.setSpacing(6)
         peak_layout = QHBoxLayout()
         
-        peak_layout.addWidget(QLabel("Graph FPS:"))
+        peak_layout.addWidget(QLabel("FPS:"))
         self.combo_fps = QComboBox()
         self.combo_fps.addItems(["10 FPS", "30 FPS", "60 FPS", "120 FPS"])
         self.combo_fps.setCurrentIndex(GRAPH_FPS_DEFAULT_INDEX)
-        self.combo_fps.setFixedWidth(120) 
+        self.combo_fps.setFixedWidth(100)
+        # Keep the popup wide enough for "120 FPS" even though the closed
+        # control is compact; otherwise Qt elides items to "12...PS".
+        self.combo_fps.view().setMinimumWidth(132)
+        self.combo_fps.view().setTextElideMode(Qt.ElideNone)
         self.combo_fps.currentIndexChanged.connect(self.change_fps)
         peak_layout.addWidget(self.combo_fps)
 
-        peak_layout.addWidget(QLabel("Time Decay:"))
+        peak_layout.addWidget(QLabel("Decay:"))
         self.combo_smooth = QComboBox()
         self.combo_smooth.addItems(["Instant", "Fast", "Medium", "Slow"])
-        self.combo_smooth.setCurrentIndex(1) 
-        self.combo_smooth.setFixedWidth(120) 
+        self.combo_smooth.setCurrentIndex(1)
+        self.combo_smooth.setFixedWidth(100)
+        self.combo_smooth.view().setMinimumWidth(120)
+        self.combo_smooth.view().setTextElideMode(Qt.ElideNone)
         self.combo_smooth.currentIndexChanged.connect(self.change_smoothing)
         peak_layout.addWidget(self.combo_smooth)
 
@@ -944,16 +956,17 @@ class MainWindow(QMainWindow):
         self.btn_stereo_scope.setChecked(False)
         self.btn_stereo_scope.clicked.connect(self.toggle_stereo_scope)
         peak_layout.addWidget(self.btn_stereo_scope)
-        
+
+        self.btn_full_scope = QPushButton("Scope: Off")
+        self.btn_full_scope.setCheckable(True)
+        self.btn_full_scope.setChecked(False)
+        self.btn_full_scope.setToolTip(
+            "Compact peak scope: fast waveform with 0 dBFS, -0.5 dB limiter and peak dots"
+        )
+        self.btn_full_scope.clicked.connect(self.toggle_full_scope)
+        peak_layout.addWidget(self.btn_full_scope)
         peak_layout.addStretch()
-        self.lbl_peak = QLabel("Peak: -inf dB")
-        self.lbl_peak.setFixedWidth(_PEAK_LABEL_WIDTH)
-        self.lbl_peak.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-        self.lbl_peak.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.lbl_peak.setToolTip("Post-HRTF peak and active auto-trim attenuation")
-        self.lbl_peak.setStyleSheet("color: #34c759; font-weight: bold; font-family: 'Helvetica Neue';")
-        peak_layout.addWidget(self.lbl_peak)
-        
+
         spec_layout.addLayout(peak_layout)
 
         perf_row = QHBoxLayout()
@@ -965,6 +978,15 @@ class MainWindow(QMainWindow):
         self.lbl_perf.setToolTip("Start playback to measure real graph FPS.")
         perf_row.addWidget(self.lbl_perf)
         perf_row.addStretch()
+
+        self.lbl_peak = QLabel("Peak: -inf dB")
+        self.lbl_peak.setFixedWidth(_PEAK_LABEL_WIDTH)
+        self.lbl_peak.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self.lbl_peak.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_peak.setToolTip("Post-HRTF peak and active auto-trim attenuation")
+        self.lbl_peak.setStyleSheet("color: #34c759; font-weight: bold; font-family: 'Helvetica Neue';")
+        perf_row.addWidget(self.lbl_peak)
+
         spec_layout.addLayout(perf_row)
 
         # Graph
@@ -1023,6 +1045,9 @@ class MainWindow(QMainWindow):
         self.stereo_analyzer = StereoAnalyzerWidget(self)
         self.stereo_analyzer.setVisible(False)
         spec_row.addWidget(self.stereo_analyzer)
+        self.full_scope = FullScaleScopeWidget(self)
+        self.full_scope.setVisible(False)
+        spec_row.addWidget(self.full_scope, 0, Qt.AlignTop)
         spec_layout.addLayout(spec_row, stretch=1)
         right_layout.addWidget(spec_card, stretch=1)
 
@@ -1206,6 +1231,7 @@ class MainWindow(QMainWindow):
             self.btn_go_live.blockSignals(False)
             self.engine.use_mac_tap = False
             self.engine.auto_trim_gain = 1.0
+            self.engine.output_makeup_gain = 1.0
             self.slider_seek.setEnabled(True)
             self.btn_prev.setEnabled(True)
             self.btn_next.setEnabled(True)
@@ -1213,7 +1239,10 @@ class MainWindow(QMainWindow):
         track = item.data(Qt.UserRole)
         if not isinstance(track, dict) or track.get("_is_header"):
             return
+        self._last_user_track_path = track['path']
         self.current_track_index = next((i for i, t in enumerate(self.library_tracks) if t['path'] == track['path']), -1)
+        self._peak_hold = 0.0
+        self._peak_hold_t = None
         
         self.lbl_track_title.setText(track['title'])
         self.lbl_track_artist.setText(track['artist'])
@@ -1316,11 +1345,12 @@ class MainWindow(QMainWindow):
             
             self.engine.current_frame = 0
             
+            # _update_hrirs()/_update_filters() already recompute the
+            # attenuate-only per-track output gain, so don't scan twice.
             if self.engine.sofa_data is not None:
                 self.engine._update_hrirs()
             else:
                 self.engine._update_filters()
-            
             total_sec = len(self.engine.audio_data) / self.engine.fs
             self.lbl_time_total.setText(self.format_time(total_sec))
             self.btn_export.setEnabled(True)
@@ -1510,6 +1540,7 @@ class MainWindow(QMainWindow):
         else:
             self.live_tonal_timer.stop()
             self.engine.auto_trim_gain = 1.0
+            self.engine.output_makeup_gain = 1.0
             saved_fs = getattr(self.engine, "file_fs", None)
             if saved_fs:
                 self.engine.fs = saved_fs
@@ -1616,6 +1647,10 @@ class MainWindow(QMainWindow):
         if not state and self.engine.rust_dsp is not None:
             self.engine.rust_dsp.reset()
         self.engine.dsp_bypass = bool(state)
+        # Keep DSP on/off level-matched with the per-track attenuate-only gain.
+        self.engine.output_makeup_gain = (
+            self.engine.output_gain_bypass if state else self.engine.output_gain_dsp
+        )
         self.btn_bypass.setText("DSP Active" if not state else "DSP Bypassed")
         
         if state and self.engine.bit_perfect:
@@ -1660,6 +1695,7 @@ class MainWindow(QMainWindow):
             cur_vol = self.slider_vol.value()
             self._pre_bp_vol = cur_vol
             self.engine.auto_trim_gain = 1.0
+            self.engine.output_makeup_gain = 1.0
             self.engine.dsp_bypass = True
             self.btn_bypass.setChecked(True)
             self.btn_bypass.setText("DSP Bypassed")
@@ -1680,6 +1716,9 @@ class MainWindow(QMainWindow):
                 self._bp_ramp_timer.start()
         else:
             self.engine.bit_perfect = False
+            self.engine.output_makeup_gain = (
+                self.engine.output_gain_bypass if self.engine.dsp_bypass else self.engine.output_gain_dsp
+            )
             self.btn_bit_perfect.setText("Bit-Perfect: Off")
             self.slider_vol.setEnabled(True)
             safe_def = 80 if getattr(self.engine, 'use_mac_tap', False) else 44
@@ -1904,6 +1943,18 @@ class MainWindow(QMainWindow):
 
             lag = int((1.0 - frac) * last_frames)
             h_audio = (head - lag) % b
+
+            if getattr(self, 'full_scope', None) is not None and self.full_scope.isVisible():
+                n_scope = min(1024, b)
+                if h_audio >= n_scope:
+                    pre_sc = self.engine.viz_ring_float[h_audio-n_scope:h_audio].copy()
+                    post_sc = self.engine.viz_ring_out[h_audio-n_scope:h_audio].copy()
+                else:
+                    wrap_s = n_scope - h_audio
+                    pre_sc = np.concatenate((self.engine.viz_ring_float[-wrap_s:], self.engine.viz_ring_float[:h_audio]))
+                    post_sc = np.concatenate((self.engine.viz_ring_out[-wrap_s:], self.engine.viz_ring_out[:h_audio]))
+                self.full_scope.update_from_samples(pre_sc, post_sc)
+
             if h_audio >= n_fft:
                 np.copyto(self.chunk_in_buf, self.engine.viz_ring_in[h_audio-n_fft:h_audio])
                 np.copyto(self.chunk_out_buf, self.engine.viz_ring_out[h_audio-n_fft:h_audio])
@@ -1935,26 +1986,46 @@ class MainWindow(QMainWindow):
                     self._cached_hrir_gain = np.interp(f, f_raw, gain_raw)
                 P_hrir_db = np.maximum(10 * np.log10((P_in * self._cached_hrir_gain) + 1e-12), -110.0)
 
-            peak = np.max(np.abs(self.chunk_out_buf))
-            peak_db = 20 * np.log10(peak + 1e-12)
+            # Peak-hold display: jump up instantly, then decay smoothly. The
+            # raw per-frame peak flickered by several dB and made the label
+            # unreadable, so show the held maximum instead.
+            peak = float(np.max(np.abs(self.chunk_out_buf)))
+            now = time.perf_counter()
+            dt = 0.0 if getattr(self, "_peak_hold_t", None) is None else max(
+                0.0, min(0.5, now - self._peak_hold_t))
+            self._peak_hold_t = now
+            decay = 10.0 ** (-6.0 * dt / 20.0)
+            hold = max(peak, getattr(self, "_peak_hold", 0.0) * decay)
+            if hold < 0.002:
+                hold = 0.0
+            self._peak_hold = hold
+            peak_db = 20 * np.log10(hold + 1e-12)
+
+            trim = getattr(self.engine, "auto_trim_gain", 1.0)
+            emergency = (trim < 0.999 and hold > 0.0
+                         and not self.engine.float_mode
+                         and not self.engine.bit_perfect)
             if peak_db > 0.0:
                 if self.engine.float_mode:
-                    self._set_peak_readout(
-                        f"Peak: +{peak_db:.1f} dB (32f OVER)", "#ff9500"
-                    )
+                    if getattr(self.engine, "output_is_float", True):
+                        self._set_peak_readout(
+                            f"Peak: +{peak_db:.1f} dB (32f)", "#34c759"
+                        )
+                    else:
+                        self._set_peak_readout(
+                            f"Peak: +{peak_db:.1f} dB (DAC CLIP)", "#ff3b30"
+                        )
                 else:
                     self._set_peak_readout(
-                        f"Peak: +{peak_db:.1f} dB (CLIPPING!)", "#ff3b30"
+                        f"Peak: +{peak_db:.1f} dB (CLIP!)", "#ff3b30"
                     )
+            elif emergency:
+                self._set_peak_readout(
+                    f"Peak: {peak_db:.1f} dB (LIM {20 * np.log10(max(trim, 1e-9)):+.1f})",
+                    "#ff9500",
+                )
             else:
-                trim = getattr(self.engine, "auto_trim_gain", 1.0)
-                if trim < 0.995 and not self.engine.float_mode and not self.engine.bit_perfect:
-                    gr_db = 20.0 * np.log10(max(trim, 1e-9))
-                    self._set_peak_readout(
-                        f"Peak: {peak_db:.1f} dB (LIM {gr_db:.1f} dB)", "#ff9500"
-                    )
-                else:
-                    self._set_peak_readout(f"Peak: {peak_db:.1f} dB", "#34c759")
+                self._set_peak_readout(f"Peak: {peak_db:.1f} dB", "#34c759")
 
             if getattr(self, 'smoothed_in', None) is None:
                 self.smoothed_in = P_in_db
@@ -2164,6 +2235,13 @@ class MainWindow(QMainWindow):
         if hasattr(self, "save_session_state"):
             self.save_session_state()
 
+    def toggle_full_scope(self, checked):
+        visible = bool(checked)
+        self.full_scope.setVisible(visible)
+        self.btn_full_scope.setText("Scope: On" if visible else "Scope: Off")
+        if hasattr(self, "save_session_state"):
+            self.save_session_state()
+
     def toggle_dsp_panel(self, checked):
         visible = bool(checked)
         self.dsp_panel.setVisible(visible)
@@ -2190,8 +2268,9 @@ class MainWindow(QMainWindow):
 
     def update_volume(self, val):
         new_v = val / 100.0
-        if new_v < self.engine.volume:
-            self.engine.auto_trim_gain = 1.0
+        # Fixed per-track output gain stays constant; volume is pre-DSP input gain.
+        # Emergency clamp state can be cleared on user volume change.
+        self.engine.auto_trim_gain = 1.0
         self.engine.volume = new_v
         self.lbl_vol.setText(f"{val} %")
         self.engine._sync_rust_params()
@@ -2290,29 +2369,168 @@ class MainWindow(QMainWindow):
         os.makedirs(state_dir, exist_ok=True)
         return os.path.join(state_dir, "session.json")
 
-    def filter_playlist(self, text):
-        query = text.strip().lower()
-        visible_count = 0
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            track = item.data(Qt.UserRole) or {}
-            if track.get("_is_header"):
-                item.setHidden(bool(query))
-                continue
-            haystack = f"{track.get('title', '')} {track.get('artist', '')} {track.get('album', '')}".lower()
-            match = (query in haystack)
-            item.setHidden(not match)
-            if match:
-                visible_count += 1
+    def _on_list_item_clicked(self, item):
+        if item is None:
+            return
+        d = item.data(Qt.UserRole)
+        if isinstance(d, dict) and not d.get("_is_header") and d.get("path"):
+            self._last_user_track_path = d["path"]
 
+    def _current_focus_path(self):
+        """The track the user last picked/selected, for post-search focus."""
+        item = self.list_widget.currentItem() if hasattr(self, "list_widget") else None
+        if item is not None:
+            d = item.data(Qt.UserRole)
+            if isinstance(d, dict) and not d.get("_is_header") and d.get("path"):
+                return d["path"]
+        path = getattr(self, "_last_user_track_path", None)
+        if path:
+            return path
+        if 0 <= self.current_track_index < len(self.library_tracks):
+            return self.library_tracks[self.current_track_index].get("path")
+        return None
+
+    def _focus_list_item(self, path, center=True):
+        if not path:
+            return False
+        for r in range(self.list_widget.count()):
+            it = self.list_widget.item(r)
+            d = it.data(Qt.UserRole) or {}
+            if isinstance(d, dict) and not d.get("_is_header") and d.get("path") == path:
+                self.list_widget.setCurrentItem(it)
+                self.list_widget.scrollToItem(
+                    it,
+                    QAbstractItemView.PositionAtCenter if center
+                    else QAbstractItemView.EnsureVisible)
+                return True
+        return False
+
+    def _go_to_album(self, track):
+        """Reveal this track inside its full album group."""
+        if not isinstance(track, dict):
+            return
+        path = track.get("path")
+        album = (track.get("album") or "").strip()
+        if not path or not album:
+            return
+        self._last_user_track_path = path
+        if self.combo_group.currentIndex() not in (3, 4):
+            self.combo_group.blockSignals(True)
+            self.combo_group.setCurrentIndex(4)
+            self.combo_group.blockSignals(False)
+        if hasattr(self, "search_input") and self.search_input.text():
+            self.search_input.blockSignals(True)
+            self.search_input.clear()
+            self.search_input.blockSignals(False)
+        self._search_filter = ""
+        self._focus_after_sort = path
+        self.apply_sort()
+
+    def filter_playlist(self, text):
+        query = text.strip().casefold()
+        if query == getattr(self, "_search_filter", ""):
+            return
+        focus = None
+        if not query and getattr(self, "_search_filter", ""):
+            # Closing the search should land on the track the user picked,
+            # not jump back to the top of the library. Only fall back to the
+            # start when nothing has been chosen.
+            focus = self._current_focus_path()
+        self._search_filter = query
+        self._rebuild_playlist_widget(focus)
         if query:
             self.list_widget.setDragDropMode(QListWidget.NoDragDrop)
-            self.lbl_lib_info.setText(f"Showing {visible_count} of {len(self.library_tracks)} tracks")
-        else:
-            self.list_widget.setDragDropMode(QListWidget.InternalMove)
+            shown = sum(
+                1 for r in range(self.list_widget.count())
+                if not (self.list_widget.item(r).data(Qt.UserRole) or {}).get("_is_header"))
             self.lbl_lib_info.setText(
-                f"{len(self.library_tracks)} tracks in playlist" if self.library_tracks else "Library empty"
-            )
+                f"Showing {shown} of {len(self.library_tracks)} tracks")
+        else:
+            group_idx = self.combo_group.currentIndex() if hasattr(self, "combo_group") else 0
+            self.list_widget.setDragDropMode(
+                QListWidget.NoDragDrop if group_idx in (3, 4)
+                else QListWidget.InternalMove)
+            self.lbl_lib_info.setText(
+                f"{len(self.library_tracks)} tracks in playlist"
+                if self.library_tracks else "Library empty")
+
+    def _folder_primary_artists(self, tracks):
+        """Resolve one canonical artist per album folder.
+
+        Albums with per-track feature artists ("Artist/ AURORA",
+        "Artist/ Lil Uzi Vert") would otherwise split into several header
+        groups. Prefer an artist name that every other variant starts with,
+        then the most common name. Keying by folder keeps unrelated albums
+        that happen to share a title separate.
+        """
+        counts = {}
+        for t in tracks:
+            path = t.get("path") or ""
+            if not path:
+                continue
+            folder = os.path.dirname(os.path.abspath(path))
+            name = (t.get("albumartist") or t.get("artist")
+                    or "Unknown Artist").strip()
+            per = counts.setdefault(folder, {})
+            per[name] = per.get(name, 0) + 1
+        primary = {}
+        for alb, per in counts.items():
+            names = list(per)
+            chosen = None
+            for a in names:
+                al = a.casefold()
+                if all(o == a or o.casefold().startswith(al) for o in names):
+                    chosen = a
+                    break
+            if chosen is None:
+                best = max(per.values())
+                candidates = [a for a, n in per.items() if n == best]
+                chosen = min(candidates, key=lambda x: (len(x), x.casefold()))
+            primary[alb] = chosen
+        return primary
+
+    def _ranked_search_results(self, query):
+        """Rank matches so name/word starts come before mid-word substrings."""
+        q = query.strip().casefold()
+        if not q:
+            return list(self.library_tracks)
+
+        def word_start(value):
+            return re.search(
+                r"(?:^|[^0-9a-z])" + re.escape(q), value) is not None
+
+        scored = []
+        for idx, t in enumerate(self.library_tracks):
+            title = (t.get("title") or "").casefold()
+            artist = (t.get("artist") or "").casefold()
+            album = (t.get("album") or "").casefold()
+            aa = (t.get("albumartist") or "").casefold()
+            if (aa and aa.startswith(q)) or artist.startswith(q):
+                bucket = 0
+            elif album.startswith(q):
+                bucket = 1
+            elif title.startswith(q):
+                bucket = 2
+            elif (aa and word_start(aa)) or word_start(artist):
+                bucket = 3
+            elif word_start(album):
+                bucket = 4
+            elif word_start(title):
+                bucket = 5
+            elif q in artist or (aa and q in aa):
+                bucket = 6
+            elif q in album:
+                bucket = 7
+            elif q in title:
+                bucket = 8
+            else:
+                continue
+            key = (bucket, artist, album,
+                   int(t.get("disc_no", 1) or 1),
+                   int(t.get("track_no", 0) or 0), title, idx)
+            scored.append((key, t))
+        scored.sort(key=lambda pair: pair[0])
+        return [t for _, t in scored]
 
     def apply_sort(self, *args):
         if not self.library_tracks:
@@ -2328,6 +2546,17 @@ class MainWindow(QMainWindow):
         
         # Disable the A-Z button in Custom mode since custom is manually sorted
         self.btn_sort_dir.setEnabled(group_idx != 0)
+        if group_idx in (3, 4) or getattr(self, "_search_filter", ""):
+            self.list_widget.setDragDropMode(QListWidget.NoDragDrop)
+        else:
+            self.list_widget.setDragDropMode(QListWidget.InternalMove)
+
+        primary = (self._folder_primary_artists(self.library_tracks)
+                   if group_idx in (3, 4) else {})
+
+        def alb_artist(t):
+            folder = os.path.dirname(os.path.abspath(t.get('path') or ''))
+            return primary.get(folder, t.get('artist') or '')
 
         if group_idx == 0:
             self.library_tracks = list(self.custom_tracks)
@@ -2338,10 +2567,14 @@ class MainWindow(QMainWindow):
         elif group_idx == 3:
             self.library_tracks.sort(key=lambda t: (t.get('album', '').lower(), int(t.get('disc_no', 1)), int(t.get('track_no', 0)), t.get('title', '').lower()), reverse=reverse)
         elif group_idx == 4:
-            self.library_tracks.sort(key=lambda t: (t.get('artist', '').lower(), t.get('album', '').lower(), int(t.get('disc_no', 1)), int(t.get('track_no', 0)), t.get('title', '').lower()), reverse=reverse)
+            # Group by canonical album artist, not per-track feature artists,
+            # so collaborations stay inside their album.
+            self.library_tracks.sort(key=lambda t: (alb_artist(t).lower(), t.get('album', '').lower(), int(t.get('disc_no', 1)), int(t.get('track_no', 0)), t.get('title', '').lower()), reverse=reverse)
 
+        focus = getattr(self, "_focus_after_sort", None)
+        self._focus_after_sort = None
         self._refresh_playlist_labels()
-        self._rebuild_playlist_widget(current_path)
+        self._rebuild_playlist_widget(focus or current_path)
         self.save_session_state()
 
     def _on_mini_cover_ready(self, path, qimg):
@@ -2350,7 +2583,7 @@ class MainWindow(QMainWindow):
             mem = {}
             self._visible_covers = mem
         pm = QPixmap.fromImage(qimg) if (qimg is not None and not qimg.isNull()) else None
-        while len(mem) > 160:
+        while len(mem) > 512:
             mem.pop(next(iter(mem)))
         mem[path] = pm
         pending = getattr(self, "_mini_cover_pending", None)
@@ -2384,14 +2617,17 @@ class MainWindow(QMainWindow):
             top_idx = self.list_widget.indexAt(vp.topLeft())
             bot_idx = self.list_widget.indexAt(vp.bottomLeft())
             r0 = max(0, top_idx.row() if top_idx.isValid() else 0)
-            r1 = min(self.list_widget.count() - 1, (bot_idx.row() if bot_idx.isValid() else r0 + 25) + 2)
+            r1 = min(self.list_widget.count() - 1, (bot_idx.row() if bot_idx.isValid() else r0 + 25) + 4)
             for r in range(r0, r1 + 1):
                 it = self.list_widget.item(r)
                 if it is None or it.isHidden():
                     continue
                 d = it.data(Qt.UserRole)
                 if isinstance(d, dict):
-                    p = d.get("sample_path") if d.get("_is_header") else d.get("path")
+                    if d.get("_is_header"):
+                        p = d.get("sample_path")
+                    else:
+                        p = self._mini_cover_path_for_track(d.get("path"))
                     if p and p not in visible_paths:
                         visible_paths.append(p)
 
@@ -2413,9 +2649,7 @@ class MainWindow(QMainWindow):
         def _decode_job(p, sig):
             img = None
             try:
-                raw = _extract_cover_bytes(p)
-                if raw:
-                    img = _decode_mini_thumb(raw)
+                img = _mini_thumb_for_path(p)
             except Exception:
                 img = None
             sig.loaded.emit(p, img)
@@ -2448,20 +2682,56 @@ class MainWindow(QMainWindow):
             from concurrent.futures import ThreadPoolExecutor
             # Four small decoders keep visible rows filling at an even pace;
             # tag/folder reads are cached and cancellation drops stale rows.
-            self._mini_cover_pool = ThreadPoolExecutor(max_workers=4)
+            self._mini_cover_pool = ThreadPoolExecutor(max_workers=6)
             self._mini_cover_futures = {}
             self._mini_cover_queue = []
             self._mini_cover_debounce = QTimer(self)
             self._mini_cover_debounce.setSingleShot(True)
-            self._mini_cover_debounce.setInterval(20)
+            self._mini_cover_debounce.setInterval(24)
             self._mini_cover_debounce.timeout.connect(self._flush_queued_covers)
         q = self._mini_cover_queue
         if path not in q:
             q.append(path)
             if len(q) > 36:
                 del q[:len(q) - 36]
-        self._mini_cover_debounce.start()
+        # Do not restart the timer on every paint: a repainting viewport used
+        # to starve the flush indefinitely, leaving every thumbnail grey until
+        # the user stopped scrolling. Fire once per interval instead.
+        if not self._mini_cover_debounce.isActive():
+            self._mini_cover_debounce.start()
         return None
+
+    def _mini_cover_path_for_track(self, path):
+        """Map a track to the album's representative cover source.
+
+        Tracks in one album folder share artwork; loading it once keeps the
+        list background and the album header identical and halves the work.
+        """
+        if not path:
+            return path
+        sources = getattr(self, "_folder_cover_source", None)
+        if not sources:
+            return path
+        try:
+            folder = os.path.dirname(os.path.abspath(path))
+        except Exception:
+            return path
+        return sources.get(folder, path)
+
+    def _mini_cover_status(self, path):
+        """'ready' | 'missing' | 'pending' | 'unknown' for a cover path."""
+        if not path:
+            return "unknown"
+        mem = getattr(self, "_visible_covers", None)
+        if mem is not None and path in mem:
+            return "ready" if mem[path] is not None else "missing"
+        pending = getattr(self, "_mini_cover_pending", None)
+        if pending is not None and path in pending:
+            return "pending"
+        futures = getattr(self, "_mini_cover_futures", None)
+        if futures is not None and path in futures:
+            return "pending"
+        return "unknown"
 
     def _get_mini_cover(self, path):
         if not path:
@@ -2484,66 +2754,201 @@ class MainWindow(QMainWindow):
         cache[folder_key] = pm
         return pm
 
-    def _format_track_label(self, track):
+    @staticmethod
+    def _featured_suffix(track, primary):
+        """Return ' (feat. X & Y)' for guest artists not already in the title.
+
+        Works from the track artist field relative to the album's canonical
+        artist, so collaborations are visible even when the title is plain.
+        """
+        if not primary:
+            return ""
+        title = track.get("title") or ""
+        # If the title already declares its guests, trust it and avoid a
+        # second "(feat. ...)" block.
+        if re.search(r"\b(?:feat\.?|ft\.?)\b", title, re.IGNORECASE):
+            return ""
+        artist = (track.get("artist") or "").strip()
+        if not artist:
+            return ""
+        primary_cf = primary.strip().casefold()
+        artist_cf = artist.casefold()
+        if artist_cf == primary_cf:
+            return ""
+        idx = artist_cf.find(primary_cf)
+        # Only treat "<primary> / <guest>" or "<primary> feat. <guest>" as a
+        # feature. Albums by a different artist (compilations) are not guests.
+        if idx != 0:
+            return ""
+        rest = artist[len(primary):].strip(" /,;&-")
+        if not rest:
+            return ""
+        parts = [p.strip(" /,;&-") for p in re.split(
+            r"\s*(?:/|;|,|&|\bfeat\.?\b|\bft\.?\b|\bwith\b)\s*",
+            rest, flags=re.IGNORECASE)]
+        title_cf = title.casefold()
+        featured = []
+        for p in parts:
+            if not p:
+                continue
+            if p.casefold() in title_cf:
+                continue
+            if p.casefold() not in [f.casefold() for f in featured]:
+                featured.append(p)
+        if not featured:
+            return ""
+        if len(featured) == 1:
+            names = featured[0]
+        elif len(featured) == 2:
+            names = f"{featured[0]} & {featured[1]}"
+        else:
+            names = ", ".join(featured[:-1]) + f" & {featured[-1]}"
+        return f" (feat. {names})"
+
+    def _format_track_label(self, track, include_artist=None,
+                            primary_artist=None):
         group_idx = self.combo_group.currentIndex() if hasattr(self, "combo_group") else 0
+        if include_artist is None:
+            query = getattr(self, "_search_filter", "")
+            include_artist = bool(query) or group_idx not in (3, 4)
         t_no = int(track.get('track_no', 0) or 0)
+        title = track.get('title', '')
+        artist = track.get('artist', 'Unknown Artist')
         if group_idx in (3, 4):
             num_col = f"{t_no:02d}   " if t_no > 0 else "—    "
-            return f"{num_col}{track['title']} - {track['artist']}"
-        elif group_idx == 2:
-            return f"{track['artist']} - {track['title']}"
-        return f"{track['title']} - {track['artist']}"
+            if include_artist:
+                return f"{num_col}{title} - {artist}"
+            # Header already carries the artist; surface only guests.
+            feat = self._featured_suffix(track, primary_artist)
+            return f"{num_col}{title}{feat}"
+        if group_idx == 2:
+            return f"{artist} - {title}"
+        return f"{title} - {artist}"
 
     def _refresh_playlist_labels(self):
+        primary = None
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             track = item.data(Qt.UserRole)
-            if isinstance(track, dict) and not track.get("_is_header"):
-                item.setText(self._format_track_label(track))
+            if not isinstance(track, dict):
+                continue
+            if track.get("_is_header"):
+                primary = track.get("artist")
+                continue
+            item.setText(self._format_track_label(track, primary_artist=primary))
 
     def _rebuild_playlist_widget(self, current_path=None):
         self.list_widget.setUpdatesEnabled(False)
         self.list_widget.blockSignals(True)
-        if hasattr(self, '_visible_covers'): self._visible_covers.clear()
+        if hasattr(self, '_visible_covers'):
+            self._visible_covers.clear()
         self.list_widget.clear()
-        self.current_track_index = -1
+
+        playing_path = None
+        if 0 <= self.current_track_index < len(self.library_tracks):
+            playing_path = self.library_tracks[self.current_track_index].get('path')
+
         group_idx = self.combo_group.currentIndex() if hasattr(self, "combo_group") else 0
-        use_headers = group_idx in (3, 4)
+        query = getattr(self, "_search_filter", "")
+        tracks = self._ranked_search_results(query) if query else self.library_tracks
+        # Search results are deliberately flat: ranking is the point, and
+        # album headers would only interrupt it.
+        use_headers = group_idx in (3, 4) and not query
+        primary = self._folder_primary_artists(tracks) if use_headers else {}
+
+        def album_artist(t):
+            folder = os.path.dirname(os.path.abspath(t.get('path') or ''))
+            return primary.get(folder, t.get('artist') or 'Unknown Artist')
+
+        def group_key(t):
+            alb = t.get('album', 'Unknown Album')
+            if group_idx == 4:
+                return (album_artist(t), alb)
+            return ("", alb)
 
         album_counts = {}
         if use_headers:
-            for t in self.library_tracks:
-                k = (t.get('artist', 'Unknown Artist') if group_idx == 4 else "", t.get('album', 'Unknown Album'))
+            for t in tracks:
+                k = group_key(t)
                 album_counts[k] = album_counts.get(k, 0) + 1
+            # Coalesce each album group even if the underlying library order
+            # interleaves it with other artists; headers must be unique.
+            order = []
+            grouped = {}
+            for t in tracks:
+                k = group_key(t)
+                if k not in grouped:
+                    grouped[k] = []
+                    order.append(k)
+                grouped[k].append(t)
+            tracks = [t for k in order for t in grouped[k]]
 
         last_key = None
-        for i, track in enumerate(self.library_tracks):
+        self._folder_cover_source = {}
+        focus_item = None
+        for track in tracks:
             if use_headers:
-                art_k = track.get('artist', 'Unknown Artist') if group_idx == 4 else ""
-                alb_k = track.get('album', 'Unknown Album')
-                cur_key = (art_k, alb_k)
+                cur_key = group_key(track)
                 if cur_key != last_key:
                     last_key = cur_key
                     hdr = QListWidgetItem("")
                     hdr.setFlags(Qt.NoItemFlags)
                     hdr.setData(Qt.UserRole, {
                         "_is_header": True,
-                        "artist": track.get('artist', 'Unknown Artist'),
-                        "album": alb_k,
+                        "artist": album_artist(track),
+                        "album": track.get('album', 'Unknown Album'),
                         "count": album_counts.get(cur_key, 1),
                         "sample_path": track.get('path', ''),
                     })
                     self.list_widget.addItem(hdr)
-            item = QListWidgetItem(self._format_track_label(track))
+            tp = track.get('path', '')
+            if tp:
+                try:
+                    folder = os.path.dirname(os.path.abspath(tp))
+                    self._folder_cover_source.setdefault(folder, tp)
+                except Exception:
+                    pass
+            item = QListWidgetItem(
+                self._format_track_label(
+                    track,
+                    include_artist=not use_headers,
+                    primary_artist=album_artist(track) if use_headers else None))
             item.setData(Qt.UserRole, track)
             self.list_widget.addItem(item)
-            if current_path and track['path'] == current_path:
-                self.current_track_index = i
-                self.list_widget.setCurrentItem(item)
+            if current_path and tp == current_path:
+                focus_item = item
+
         self.list_widget.blockSignals(False)
         self.list_widget.setUpdatesEnabled(True)
-        if hasattr(self, "search_input"):
-            self.filter_playlist(self.search_input.text())
+
+        target_path = current_path or playing_path
+        if target_path:
+            self.current_track_index = next(
+                (i for i, t in enumerate(self.library_tracks)
+                 if t.get('path') == target_path), -1)
+        else:
+            self.current_track_index = -1
+
+        if focus_item is not None:
+            self.list_widget.setCurrentItem(focus_item)
+            header_item = None
+            for r in range(self.list_widget.row(focus_item) - 1, -1, -1):
+                d = self.list_widget.item(r).data(Qt.UserRole) or {}
+                if d.get("_is_header"):
+                    header_item = self.list_widget.item(r)
+                    break
+            if header_item is not None:
+                # Show the album header at the top, then keep the chosen
+                # track visible below it.
+                self.list_widget.scrollToItem(
+                    header_item, QAbstractItemView.PositionAtTop)
+                self.list_widget.scrollToItem(
+                    focus_item, QAbstractItemView.EnsureVisible)
+            else:
+                self.list_widget.scrollToItem(
+                    focus_item, QAbstractItemView.PositionAtCenter)
+        elif not query and not target_path:
+            self.list_widget.scrollToTop()
 
     def on_playlist_reordered(self, *args):
         current_path = None
@@ -2952,6 +3357,8 @@ class MainWindow(QMainWindow):
             return
         if not item.isSelected():
             self.list_widget.setCurrentItem(item)
+        if track.get("path"):
+            self._last_user_track_path = track["path"]
 
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
@@ -2994,6 +3401,8 @@ class MainWindow(QMainWindow):
             }}
         """)
         act_play = menu.addAction("Play Track")
+        act_album = menu.addAction("Go to Album")
+        act_album.setEnabled(bool((track.get("album") or "").strip()))
         reveal_lbl = "Show in Finder" if sys.platform == "darwin" else ("Show in Explorer" if sys.platform == "win32" else "Show in Folder")
         act_reveal = menu.addAction(reveal_lbl)
         act_props = menu.addAction("Properties...")
@@ -3003,6 +3412,8 @@ class MainWindow(QMainWindow):
         chosen = menu.exec(self.list_widget.viewport().mapToGlobal(pos))
         if chosen == act_play:
             self.play_selected_item(item)
+        elif chosen == act_album:
+            self._go_to_album(track)
         elif chosen == act_reveal:
             self._reveal_in_folder(track.get("path", ""))
         elif chosen == act_props:
@@ -3011,31 +3422,33 @@ class MainWindow(QMainWindow):
             self.remove_selected_tracks()
 
     def remove_selected_tracks(self):
-        selected_rows = sorted([self.list_widget.row(item) for item in self.list_widget.selectedItems()], reverse=True)
-        if not selected_rows:
+        selected_items = list(self.list_widget.selectedItems())
+        if not selected_items:
             return
 
-        current_path = None
+        playing_path = None
         if 0 <= self.current_track_index < len(self.library_tracks):
-            current_path = self.library_tracks[self.current_track_index]['path']
-
-        playing_removed = self.current_track_index in selected_rows
+            playing_path = self.library_tracks[self.current_track_index].get('path')
 
         removed_paths = set()
-        self.list_widget.setUpdatesEnabled(False)
-        for row in selected_rows:
-            self.list_widget.takeItem(row)
-            if 0 <= row < len(self.library_tracks):
-                removed = self.library_tracks.pop(row)
-                removed_paths.add(removed['path'])
-        self.list_widget.setUpdatesEnabled(True)
-        
-        if removed_paths:
-            self.custom_tracks = [t for t in self.custom_tracks if t['path'] not in removed_paths]
-            
-        self.list_widget.doItemsLayout() # Force layout recalculation
+        playing_removed = False
+        for item in selected_items:
+            d = item.data(Qt.UserRole) or {}
+            p = d.get('path')
+            if not p:
+                continue
+            removed_paths.add(p)
+            if p == playing_path:
+                playing_removed = True
+        if not removed_paths:
+            return
 
-        self.lbl_lib_info.setText(f"{len(self.library_tracks)} tracks" if self.library_tracks else "Library empty")
+        self.library_tracks = [
+            t for t in self.library_tracks if t.get('path') not in removed_paths]
+        self.custom_tracks = [
+            t for t in self.custom_tracks if t.get('path') not in removed_paths]
+        if getattr(self, "_last_user_track_path", None) in removed_paths:
+            self._last_user_track_path = None
 
         if playing_removed:
             self.engine.stop()
@@ -3049,14 +3462,24 @@ class MainWindow(QMainWindow):
             self.slider_seek.setValue(0)
             self.lbl_time_current.setText("00:00")
             self.lbl_time_total.setText("00:00")
-        elif current_path:
-            for i, t in enumerate(self.library_tracks):
-                if t['path'] == current_path:
-                    self.current_track_index = i
-                    break
+            focus = None
+        else:
+            focus = playing_path or getattr(self, "_last_user_track_path", None)
+            self.current_track_index = next(
+                (i for i, t in enumerate(self.library_tracks)
+                 if t.get('path') == playing_path), -1)
 
-        self.list_widget.viewport().update()
-        self.list_widget.viewport().repaint() # Force synchronous clear
+        self._rebuild_playlist_widget(focus)
+        if getattr(self, "_search_filter", ""):
+            shown = sum(
+                1 for r in range(self.list_widget.count())
+                if not (self.list_widget.item(r).data(Qt.UserRole) or {}).get("_is_header"))
+            self.lbl_lib_info.setText(
+                f"Showing {shown} of {len(self.library_tracks)} tracks")
+        else:
+            self.lbl_lib_info.setText(
+                f"{len(self.library_tracks)} tracks"
+                if self.library_tracks else "Library empty")
         self.save_session_state()
 
     def save_session_state(self):
@@ -3076,6 +3499,7 @@ class MainWindow(QMainWindow):
                 "volume": getattr(self, "_pre_bp_vol", getattr(self, "_pre_live_vol", int(round(self.engine.volume * 100)))) if (self.engine.bit_perfect or self._bp_ramp_timer.isActive() or self.engine.use_mac_tap) else int(round(self.engine.volume * 100)),
                 "shuffle": self.shuffle_enabled,
                 "stereo_scope_open": self.btn_stereo_scope.isChecked() if hasattr(self, "btn_stereo_scope") else False,
+                "full_scope_open": self.btn_full_scope.isChecked() if hasattr(self, "btn_full_scope") else False,
                 "theme": getattr(self, "current_theme", "liquid_glass"),
                 "ambient_opacity": getattr(self, "ambient_opacity", 0.30),
                 "theme_glow": getattr(self, "theme_glow", {"classic": 0.20, "light": 0.30, "liquid_glass": 1.00, "macos27_glass": 1.00}),
@@ -3202,6 +3626,10 @@ class MainWindow(QMainWindow):
             if hasattr(self, "btn_stereo_scope"):
                 self.btn_stereo_scope.setChecked(stereo_open)
                 self.toggle_stereo_scope(stereo_open)
+            full_scope_open = bool(state.get("full_scope_open", False))
+            if hasattr(self, "btn_full_scope"):
+                self.btn_full_scope.setChecked(full_scope_open)
+                self.toggle_full_scope(full_scope_open)
 
             sofa = state.get("sofa_path", "")
             if sofa and os.path.exists(sofa) and sofa != self.engine.sofa_path:

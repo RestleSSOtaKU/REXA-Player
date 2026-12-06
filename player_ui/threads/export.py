@@ -8,6 +8,9 @@ from PySide6.QtCore import QThread, Signal
 
 from utils import _fast_fftconvolve, _fast_sosfilt
 
+# Mirrors the live callback so exported A/B files reflect what is heard.
+PEAK_CEILING = 0.94406  # -0.5 dBFS Hard Clip ceiling
+
 
 class ExportThread(QThread):
     """Thread that exports processed audio to a file."""
@@ -31,11 +34,13 @@ class ExportThread(QThread):
                 return
 
             if self.engine.dsp_bypass:
-                L_out = L_in * self.engine.volume
-                R_out = R_in * self.engine.volume
+                gain = (float(getattr(self.engine, "output_makeup_gain", 1.0))
+                        * float(self.engine.volume))
+                L_out = L_in * gain
+                R_out = R_in * gain
                 if not self.engine.float_mode:
-                    np.clip(L_out, -1.0, 1.0, out=L_out)
-                    np.clip(R_out, -1.0, 1.0, out=R_out)
+                    np.clip(L_out, -PEAK_CEILING, PEAK_CEILING, out=L_out)
+                    np.clip(R_out, -PEAK_CEILING, PEAK_CEILING, out=R_out)
 
                 out_data = np.stack([L_out, R_out], axis=1)
                 sf.write(self.filename, out_data, self.engine.fs, subtype='PCM_24')
@@ -58,12 +63,14 @@ class ExportThread(QThread):
                 L_out = _fast_sosfilt(self.engine.sos_treble, L_out)
                 R_out = _fast_sosfilt(self.engine.sos_treble, R_out)
 
-            L_out *= self.engine.volume
-            R_out *= self.engine.volume
+            gain = (float(getattr(self.engine, "output_makeup_gain", 1.0))
+                    * float(self.engine.volume))
+            L_out *= gain
+            R_out *= gain
 
             if not self.engine.float_mode:
-                np.clip(L_out, -1.0, 1.0, out=L_out)
-                np.clip(R_out, -1.0, 1.0, out=R_out)
+                np.clip(L_out, -PEAK_CEILING, PEAK_CEILING, out=L_out)
+                np.clip(R_out, -PEAK_CEILING, PEAK_CEILING, out=R_out)
 
             out_data = np.stack([L_out, R_out], axis=1)
 

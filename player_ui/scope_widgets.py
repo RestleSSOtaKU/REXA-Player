@@ -1,6 +1,8 @@
 """Scope / scheme widgets: StereoAnalyzerWidget, PeakSchemeWidget, FloatSchemeButton."""
+import time
+
 import numpy as np
-from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QSizePolicy
 
@@ -185,6 +187,236 @@ class PeakSchemeWidget(QWidget):
         draw_peak(w * 0.74, w * 0.46, False, is_float, "#30d158",
                   "32-bit Float: Open Breathing", "Unclamped > 0 dBFS")
         p.end()
+
+class FullScaleScopeWidget(QWidget):
+    """Compact square peak scope with dancing peak dots.
+
+    Shows a fast (~25 ms) window of the post-gain float signal against
+    0 dBFS and the -0.5 dBFS limiter. Local high points drop a dot that
+    lingers ~0.6 s, so fast transients stay visible for a moment.
+
+    The widget paints no panel of its own: it is transparent so it merges
+    into whatever glass card / theme background hosts it.
+    """
+
+    SCOPE_MAX = 2.0     # +/- view limit => +6.02 dBFS at the top edge
+    LIMIT = 0.94406     # -0.5 dBFS Hard Clip / emergency ceiling
+    DOT_TTL = 0.60      # seconds a peak dot lingers
+    SIZE = 180
+
+    def __init__(self, mw, parent=None):
+        super().__init__(parent)
+        self.mw = mw
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self._pre = None
+        self._post = None
+        self._peak = 0.0
+        self._dots = []
+
+    def update_from_samples(self, pre, post=None):
+        if pre is None or len(pre) < 32:
+            return
+        pre = np.asarray(pre, dtype=np.float32)
+        self._pre = pre
+        self._post = None if post is None else np.asarray(post, dtype=np.float32)
+        self._peak = float(np.max(np.abs(pre)))
+        self._track_dots(pre)
+        self.update()
+
+    def _track_dots(self, pre):
+        now = time.perf_counter()
+        n = pre.size
+        buckets = 40
+        bucket = max(1, n // buckets)
+        m = (n // bucket) * bucket
+        if m < 3:
+            return
+        seg = pre[:m].reshape(-1, bucket)
+        amax = np.argmax(np.abs(seg), axis=1)
+        vals = seg[np.arange(seg.shape[0]), amax]
+        av = np.abs(vals)
+        peak = max(self._peak, 1e-6)
+        nb = len(vals)
+        for i in range(1, nb - 1):
+            if av[i] < 0.6 * peak or av[i] < 0.4:
+                continue
+            if av[i] < av[i - 1] or av[i] < av[i + 1]:
+                continue
+            x = (i + 0.5) / nb
+            v = float(vals[i])
+            for j, (dx, dv, _born) in enumerate(self._dots):
+                if abs(dx - x) < 0.045 and (dv >= 0) == (v >= 0):
+                    if abs(v) >= abs(dv):
+                        self._dots[j] = (x, v, now)
+                    break
+            else:
+                self._dots.append((x, v, now))
+        self._dots = [d for d in self._dots if now - d[2] <= self.DOT_TTL]
+        if len(self._dots) > 32:
+            self._dots = self._dots[-32:]
+
+    def paintEvent(self, event):
+        from PySide6.QtGui import QPen, QFont, QPolygonF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        is_light = is_light_surface(
+            getattr(self.mw, "current_theme", "classic"),
+            getattr(self.mw, "glass_appearance", "dark"))
+        accent = QColor(getattr(self.mw, "current_accent", "#0a84ff"))
+        fg = QColor("#161618" if is_light else "#f2f4f8")
+        sub = QColor("#6e6e73" if is_light else "#9ca3af")
+
+        # Square plotting area (no panel fill, no border - blends with the card).
+        side = min(w - 24.0, h - 26.0 - 18.0)
+        x0 = (w - side) * 0.5
+        top = 26.0
+        bottom = top + side
+        mid = top + side * 0.5
+        half = side * 0.5
+
+        def yv(v):
+            return mid - (float(v) / self.SCOPE_MAX) * half
+
+        float_mode = bool(getattr(self.mw.engine, "float_mode", False))
+        float_ok = float_mode and bool(
+            getattr(self.mw.engine, "output_is_float", True))
+        # The level that will actually clip this output path, if any.
+        hard_ceiling = None if float_ok else (1.0 if float_mode else self.LIMIT)
+        # In clip mode the pre-clamp trace is meaningful even with a float
+        # output, because the limiter itself truncates.
+        ceiling_for_marks = hard_ceiling
+
+        # Extended-range tint: neutral when float headroom is real, warning
+        # colour only when this path will truncate above the ceiling.
+        zone_from = hard_ceiling if hard_ceiling is not None else 1.0
+        zone = QColor("#ff9500" if hard_ceiling is not None else "#8e8e93")
+        zone.setAlpha(10 if not is_light else 8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(zone)
+        p.drawRect(QRectF(x0, yv(self.SCOPE_MAX), side,
+                          yv(zone_from) - yv(self.SCOPE_MAX)))
+        p.drawRect(QRectF(x0, yv(-zone_from), side,
+                          yv(-self.SCOPE_MAX) - yv(-zone_from)))
+
+        def ref(v, color, alpha, style, width):
+            c = QColor(color)
+            c.setAlpha(alpha)
+            p.setPen(QPen(c, width, style))
+            p.drawLine(QPointF(x0, yv(v)), QPointF(x0 + side, yv(v)))
+
+        top_col = "#ff9500" if ceiling_for_marks is not None else "#8e8e93"
+        ref(self.SCOPE_MAX, top_col, 170, Qt.DashLine, 1.0)
+        ref(1.0, "#ff453a" if ceiling_for_marks is not None else "#8e8e93",
+            200 if ceiling_for_marks is not None else 130, Qt.SolidLine, 1.1)
+        if not float_mode:
+            ref(self.LIMIT, "#ff9500", 190, Qt.DashLine, 1.0)
+        ref(-1.0, "#ff453a" if ceiling_for_marks is not None else "#8e8e93",
+            200 if ceiling_for_marks is not None else 130, Qt.SolidLine, 1.1)
+
+        clip_rect = QRectF(x0, top, side, side)
+
+        def draw_env(sig, color, fill_alpha, line_w, line_alpha=255):
+            if sig is None or sig.size < 2:
+                return
+            n = sig.size
+            cols = max(32, min(int(side), 220))
+            idx = (np.arange(cols + 1, dtype=np.int64) * n) // cols
+            tp, bp = [], []
+            for c in range(cols):
+                seg = sig[idx[c]:idx[c + 1]]
+                if seg.size == 0:
+                    continue
+                hi = float(seg.max())
+                lo = float(seg.min())
+                px = x0 + (c + 0.5) * side / cols
+                tp.append(QPointF(px, max(top, min(bottom, yv(hi)))))
+                bp.append(QPointF(px, max(top, min(bottom, yv(lo)))))
+            if not tp:
+                return
+            p.save()
+            p.setClipRect(clip_rect)
+            poly = QPolygonF(tp + bp[::-1])
+            fill = QColor(color)
+            fill.setAlpha(fill_alpha)
+            p.setBrush(fill if fill_alpha else Qt.NoBrush)
+            pen = QColor(color)
+            pen.setAlpha(line_alpha)
+            p.setPen(QPen(pen, line_w))
+            p.drawPolygon(poly)
+            p.restore()
+
+        if float_mode:
+            draw_env(self._pre, accent, 60, 1.1)
+        else:
+            draw_env(self._pre, "#ff9500", 42, 1.0)
+            if self._post is not None:
+                draw_env(self._post, accent, 0, 1.2)
+
+        # Peak dots linger briefly so fast transients stay readable.
+        now = time.perf_counter()
+        p.setPen(Qt.NoPen)
+        for dx, dv, born in self._dots:
+            age = now - born
+            if age > self.DOT_TTL:
+                continue
+            fade = max(0.15, 1.0 - age / self.DOT_TTL)
+            over = ceiling_for_marks is not None and abs(dv) > ceiling_for_marks
+            if over:
+                c = QColor("#ff453a" if not float_mode else "#ff9500")
+            else:
+                c = QColor("#161618" if is_light else "#f2f4f8")
+            c.setAlpha(int(40 + 195 * fade))
+            px = x0 + max(0.0, min(1.0, dx)) * side
+            py = max(top, min(bottom, yv(dv)))
+            r = 2.0 + 1.2 * fade
+            p.setBrush(c)
+            p.drawEllipse(QPointF(px, py), r, r)
+
+        # Header.
+        p.setPen(fg)
+        p.setFont(QFont(".AppleSystemUIFont", 11, QFont.Bold))
+        p.drawText(QPointF(10, 17), "Peaks")
+        db = 20.0 * np.log10(max(self._peak, 1e-9))
+        if self._peak > 1.0 and ceiling_for_marks is not None:
+            col = "#ff9500" if float_mode else "#ff3b30"
+            txt = f"+{db:.1f} dB"
+        else:
+            col = "#34c759"
+            txt = f"{db:.1f} dB"
+        p.setPen(QColor(col))
+        p.setFont(QFont(".AppleSystemUIFont", 10, QFont.Bold))
+        tw = p.fontMetrics().horizontalAdvance(txt)
+        p.drawText(QPointF(w - 10 - tw, 17), txt)
+
+        # Tiny scale tags.
+        p.setFont(QFont(".AppleSystemUIFont", 8, QFont.Bold))
+        tcol = QColor("#ff453a" if ceiling_for_marks is not None else "#8e8e93")
+        tcol.setAlpha(210 if ceiling_for_marks is not None else 150)
+        p.setPen(tcol)
+        p.drawText(QPointF(x0 + 2, yv(1.0) - 3), "0 dBFS")
+        tcol2 = QColor(top_col)
+        tcol2.setAlpha(170)
+        p.setPen(tcol2)
+        tag = "+6 dB 32f"
+        tw2 = p.fontMetrics().horizontalAdvance(tag)
+        p.drawText(QPointF(x0 + side - tw2 - 2, top + 10), tag)
+
+        gain = float(getattr(self.mw.engine, "output_makeup_gain", 1.0))
+        vol = float(getattr(self.mw.engine, "volume", 1.0))
+        gdb = 20.0 * np.log10(gain) if gain > 1e-9 else -120.0
+        vdb = 20.0 * np.log10(vol) if vol > 1e-9 else -120.0
+        mode = "32f" if float_ok else ("DAC int" if float_mode else "clip")
+        p.setPen(sub)
+        p.setFont(QFont(".AppleSystemUIFont", 8))
+        p.drawText(QPointF(10, h - 5),
+                   f"gain {gdb:+.1f}  vol {vdb:+.1f}  {mode}")
+        p.end()
+
 
 class FloatSchemeButton(RightClickPushButton):
     def __init__(self, text, mw, parent=None):

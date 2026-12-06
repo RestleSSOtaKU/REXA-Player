@@ -1,7 +1,7 @@
 """Shared constants/helpers for REXA thread modules."""
 import os
 
-APP_VERSION = "0.5.5"
+APP_VERSION = "0.6.0"
 try:
     from lfm_keys import LFM_API_KEY, LFM_API_SECRET
 except ImportError:

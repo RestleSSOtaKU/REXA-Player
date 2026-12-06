@@ -160,13 +160,55 @@ class MarqueeDelegate(QStyledItemDelegate):
             if self.parent():
                 self.parent().viewport().update()
 
+    @staticmethod
+    def _draw_no_cover_icon(painter, rect, accent):
+        """Accent-coloured "no artwork" glyph (picture frame + slash)."""
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QPainterPath, QPen
+        w = float(rect.width())
+        h = float(rect.height())
+        iw = w * 0.50
+        ih = h * 0.38
+        cx = rect.left() + w * 0.5
+        cy = rect.top() + h * 0.5
+        icon = QRectF(cx - iw * 0.5, cy - ih * 0.5, iw, ih)
+        stroke = QColor(accent)
+        stroke.setAlpha(220)
+        painter.setPen(QPen(stroke, 1.4))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(icon, 2, 2)
+        painter.drawEllipse(
+            QPointF(icon.left() + iw * 0.27, icon.top() + ih * 0.30),
+            iw * 0.075, iw * 0.075)
+        path = QPainterPath()
+        path.moveTo(icon.left() + iw * 0.08, icon.bottom() - ih * 0.12)
+        path.lineTo(icon.left() + iw * 0.40, icon.top() + ih * 0.46)
+        path.lineTo(icon.left() + iw * 0.60, icon.bottom() - ih * 0.22)
+        path.lineTo(icon.left() + iw * 0.78, icon.top() + ih * 0.55)
+        path.lineTo(icon.right() - iw * 0.08, icon.bottom() - ih * 0.12)
+        painter.drawPath(path)
+        slash = QColor(accent)
+        slash.setAlpha(235)
+        painter.setPen(QPen(slash, 1.8))
+        m = w * 0.20
+        painter.drawLine(
+            QPointF(rect.left() + m, rect.bottom() - m),
+            QPointF(rect.right() - m, rect.top() + m))
+
     def _scroll_step(self):
         if self._hover_index is None:
             self._timer.stop()
             return
         self._offset += 1.5
-        if self.parent():
-            self.parent().viewport().update()
+        parent = self.parent()
+        if parent is not None:
+            # Repaint only the hovered row; a full-viewport repaint at 60 FPS
+            # re-ran the cover request path for every visible row.
+            rect = parent.visualItemRect(self._hover_index)
+            if rect.isValid():
+                parent.viewport().update(rect)
+            else:
+                parent.viewport().update()
 
     def paint(self, painter, option, index):
         data = index.data(Qt.UserRole)
@@ -192,7 +234,28 @@ class MarqueeDelegate(QStyledItemDelegate):
             if pm is not None and not pm.isNull():
                 painter.drawPixmap(cov_rect, pm)
             else:
-                painter.fillRect(cov_rect, QColor(0, 0, 0, 35) if is_light else QColor(255, 255, 255, 22))
+                src = data.get("sample_path", "")
+                status = (mw._mini_cover_status(src)
+                          if (mw and hasattr(mw, "_mini_cover_status"))
+                          else "unknown")
+                if status == "missing":
+                    # Deliberately missing artwork: paint an accent "no cover"
+                    # tile so it reads as a known state, not a pending load.
+                    accent = QColor(getattr(mw, "current_accent", "#0a84ff"))
+                    if is_light:
+                        accent = accent.darker(115)
+                    fill = QColor(accent)
+                    fill.setAlpha(40 if not is_light else 34)
+                    painter.fillRect(cov_rect, fill)
+                    painter.setClipping(False)
+                    border = QColor(accent)
+                    border.setAlpha(120)
+                    painter.setPen(QPen(border, 1.0))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRoundedRect(cov_rect, 7, 7)
+                    self._draw_no_cover_icon(painter, cov_rect, accent)
+                else:
+                    painter.fillRect(cov_rect, QColor(0, 0, 0, 35) if is_light else QColor(255, 255, 255, 22))
             painter.setClipping(False)
 
             tx = cov_rect.right() + 10
@@ -231,7 +294,10 @@ class MarqueeDelegate(QStyledItemDelegate):
         mw = self.parent().window() if self.parent() else None
         group_idx = mw.combo_group.currentIndex() if (mw and hasattr(mw, "combo_group")) else 0
         if group_idx not in (3, 4) and isinstance(data, dict) and data.get("path") and hasattr(mw, "_get_mini_cover_async"):
-            pm = mw._get_mini_cover_async(data["path"])
+            src = data["path"]
+            if hasattr(mw, "_mini_cover_path_for_track"):
+                src = mw._mini_cover_path_for_track(src)
+            pm = mw._get_mini_cover_async(src)
             if pm is not None and not pm.isNull():
                 from PySide6.QtGui import QPainterPath, QLinearGradient
                 painter.save()

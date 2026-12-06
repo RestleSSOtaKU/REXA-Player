@@ -24,6 +24,10 @@ from utils import (
     _low_shelf_sos, _high_shelf_sos,
 )
 
+# Attenuate-only output target (-1.0 dBFS, shared with Android). Tracks whose
+# post-DSP peak exceeds this are trimmed; quieter tracks play at natural level.
+SAFE_TARGET = 0.89125
+
 
 class _FastSofaData:
     def __init__(self, time_arr, sampling_rate):
@@ -64,11 +68,17 @@ class AudioEngine(QObject):
         self.bit_perfect = False
         self.float_mode = False 
         self.low_end_mode = False
+        self.output_is_float = True
+        self.output_format_desc = "32-bit float"
         
         self.selected_device = None
         self.input_device = None
         self.use_mac_tap = False
-        self.auto_trim_gain = 1.0
+        self.auto_trim_gain = 1.0  # legacy name kept for UI; acts as emergency clamp only
+        self.output_makeup_gain = 1.0  # active per-track gain (DSP or bypass)
+        self.output_gain_dsp = 1.0     # attenuate-only gain for the DSP path
+        self.output_gain_bypass = 1.0  # attenuate-only gain for the dry path
+        self._post_dsp_peak_unity = 0.0
         self.input_stream = None
         self.live_ring = np.zeros((65536, 2), dtype=np.float32)
         self.live_write_pos = 0
@@ -107,6 +117,7 @@ class AudioEngine(QObject):
         self.viz_ring_size = 32768
         self.viz_ring_in = np.zeros(self.viz_ring_size, dtype=np.float32)
         self.viz_ring_out = np.zeros(self.viz_ring_size, dtype=np.float32)
+        self.viz_ring_float = np.zeros(self.viz_ring_size, dtype=np.float32)
         self.viz_ring_hrir = np.zeros(self.viz_ring_size, dtype=np.float32)
         self.viz_head = 0
         self.viz_state = (0, self.block_size, 0.0)
@@ -124,6 +135,7 @@ class AudioEngine(QObject):
         self.zi_treble_R = np.zeros((1, 2))
         self.cb_out_buf = np.zeros((self.block_size, 2), dtype=np.float32)
         self.cb_viz_buf = np.zeros(self.block_size, dtype=np.float32)
+        self.cb_pregain_buf = np.zeros(self.block_size, dtype=np.float32)
         self.cb_stereo_buf = np.zeros((self.block_size, 2), dtype=np.float32)
         self.cb_ramp_buf = np.ones((self.block_size, 1), dtype=np.float32)
         self._unit_ramp = np.linspace(0.0, 1.0, self.block_size, dtype=np.float32)
@@ -150,8 +162,11 @@ class AudioEngine(QObject):
 
     def _sync_rust_params(self):
         if self.rust_dsp is not None:
+            # Volume is applied as pre-DSP input gain in Python callback.
+            # Rust receives volume=1.0; fixed per-track output gain is applied
+            # in Python after DSP, with emergency clamp only.
             self.rust_dsp.set_params(
-                volume=self.volume,
+                volume=1.0,
                 bass_db=self.bass_gain,
                 treble_db=self.treble_gain,
                 tonal_match=self.tonal_match_enabled,
@@ -170,6 +185,30 @@ class AudioEngine(QObject):
                 self.h_LL_fft_raw,
                 self.h_RL_fft_raw,
             )
+
+    def recompute_fixed_output_gain(self):
+        """One attenuate-only per-track gain, from the *source* peak.
+
+        Applied equally to the DSP and dry paths, so switching DSP on/off or
+        Float/Hard Clip only changes the processing, not the loudness. The
+        source peak is a cheap numpy max (no full-track DSP scan). A track is
+        only trimmed when it would exceed SAFE_TARGET (-1.0 dBFS); quieter
+        tracks play at natural level.
+        """
+        self.output_gain_dsp = 1.0
+        self.output_gain_bypass = 1.0
+        self.output_makeup_gain = 1.0
+        self.auto_trim_gain = 1.0
+        if self.audio_data is None or self.bit_perfect or not len(self.audio_data):
+            self._post_dsp_peak_unity = 0.0
+            return 1.0
+        peak = float(np.max(np.abs(self.audio_data)))
+        self._post_dsp_peak_unity = peak
+        gain = min(1.0, SAFE_TARGET / peak) if peak > 1e-6 else 1.0
+        self.output_gain_dsp = gain
+        self.output_gain_bypass = gain
+        self.output_makeup_gain = gain
+        return gain
 
     def update_bass(self, gain_db):
         self.bass_gain = gain_db
@@ -469,6 +508,12 @@ class AudioEngine(QObject):
         self.R_pad = np.zeros(self.N)
         self._ensure_rust_engine()
         self._push_rust_filters()
+        # Recompute fixed output gain when filter shape changes.
+        if self.audio_data is not None and not self.bit_perfect:
+            try:
+                self.recompute_fixed_output_gain()
+            except Exception:
+                pass
 
     def _input_callback(self, indata, frames, time_info, status):
         n = len(indata)
@@ -548,6 +593,7 @@ class AudioEngine(QObject):
                 self.input_stream.start()
             import gc; gc.disable()
             self.stream.start()
+            self._update_output_format()
             if sys.platform == "darwin":
                 if self.selected_device is not None:
                     self.stream_is_exclusive = True
@@ -577,6 +623,7 @@ class AudioEngine(QObject):
                     )
                     self.stream.start()
                     self.stream_is_exclusive = False
+                    self._update_output_format()
                     self.stream_mode_status = "Shared Mode fallback (DAC busy in another app — OS resampling may occur)"
                     return
                 except Exception as e2:
@@ -634,6 +681,41 @@ class AudioEngine(QObject):
         if self.rust_dsp is not None:
             self.rust_dsp.reset()
 
+    def _update_output_format(self):
+        """Best-effort: does the active output stream carry float headroom?
+
+        macOS CoreAudio reports the HAL stream format; a float stream means
+        samples above 0 dBFS are representable and are not truncated by the OS.
+        """
+        self.output_is_float = True
+        self.output_format_desc = "32-bit float"
+        try:
+            if sys.platform == "darwin":
+                from output_format import macos_output_format
+                name = None
+                try:
+                    idx = self.selected_device
+                    if idx is None:
+                        idx = sd.query_devices(kind="output")["index"]
+                    name = sd.query_devices(idx)["name"]
+                except Exception:
+                    name = None
+                info = macos_output_format(name)
+                if info:
+                    self.output_is_float = bool(info["is_float"])
+                    self.output_format_desc = (
+                        f"{info['bits']}-bit "
+                        f"{'float' if info['is_float'] else 'int'} "
+                        f"@ {info['rate'] / 1000.0:.1f} kHz")
+            elif sys.platform == "win32":
+                self.output_is_float = not bool(
+                    getattr(self, "stream_is_exclusive", False))
+                self.output_format_desc = (
+                    "32-bit float" if self.output_is_float
+                    else "integer exclusive")
+        except Exception as e:
+            print(f"output format detect failed: {e}")
+
     def _audio_callback(self, outdata, frames, time_info, status):
         if not self.is_playing or (self.audio_data is None and self.input_device is None and not self.use_mac_tap):
             outdata.fill(0)
@@ -686,23 +768,28 @@ class AudioEngine(QObject):
          if self.dsp_hist_count < 4096:
              self.dsp_hist_count += 1
 
-         if not self.float_mode and not self.bit_perfect:
-             ceiling = 0.94406  # -0.5 dBFS headroom ceiling
-             prev_trim = self.auto_trim_gain
-             pk = float(np.max(np.abs(out_slice)))
-             if pk * prev_trim > ceiling:
-                 self.auto_trim_gain = ceiling / max(pk, 1e-9)
-             elif prev_trim < 1.0:
-                 self.auto_trim_gain = min(1.0, prev_trim * 1.015)
-             if prev_trim < 0.9999 or self.auto_trim_gain < 0.9999:
-                 if abs(self.auto_trim_gain - prev_trim) > 1e-5:
-                     ramp = self.cb_ramp_buf[:frames, 0]
-                     np.multiply(self._unit_ramp[:frames], float(self.auto_trim_gain - prev_trim), out=ramp)
-                     np.add(ramp, float(prev_trim), out=ramp)
-                     np.multiply(out_slice, self.cb_ramp_buf[:frames], out=out_slice)
+         if not self.bit_perfect:
+             # Same per-track gain in Float and Hard Clip; volume is a post-DSP
+             # listening level on both desktop and Android. Only the clip stage
+             # differs between the two schemes.
+             ceiling = 0.94406  # -0.5 dBFS hard cap (emergency only)
+             out_gain = float(getattr(self, 'output_makeup_gain', 1.0)) * float(self.volume)
+             if abs(out_gain - 1.0) > 1e-6:
+                 np.multiply(out_slice, out_gain, out=out_slice)
+         # Capture the true post-gain, pre-clamp float signal for the scope.
+         pregain_L = self.cb_pregain_buf[:frames]
+         np.copyto(pregain_L, out_slice[:, 0])
+         if not self.bit_perfect:
+             if not self.float_mode:
+                 pk = float(np.max(np.abs(out_slice)))
+                 if pk > ceiling:
+                     # Emergency clamp only - normal path should never hit this.
+                     np.clip(out_slice, -ceiling, ceiling, out=out_slice)
+                     self.auto_trim_gain = ceiling / max(pk, 1e-9)
                  else:
-                     np.multiply(out_slice, self.auto_trim_gain, out=out_slice)
-             np.clip(out_slice, -1.0, 1.0, out=out_slice)
+                     self.auto_trim_gain = 1.0
+             else:
+                 self.auto_trim_gain = 1.0
          st_dst = self.cb_stereo_buf[:frames]
          np.copyto(st_dst, out_slice)
          self.latest_stereo_out = st_dst
@@ -712,6 +799,15 @@ class AudioEngine(QObject):
 
         else:
             np.copyto(outdata, in_block)
+            if not self.bit_perfect:
+                g = float(getattr(self, 'output_makeup_gain', 1.0)) * float(self.volume)
+                if abs(g - 1.0) > 1e-6:
+                    np.multiply(outdata, g, out=outdata)
+            if frames <= len(self.cb_pregain_buf):
+                pregain_L = self.cb_pregain_buf[:frames]
+                np.copyto(pregain_L, outdata[:, 0])
+            else:
+                pregain_L = outdata[:, 0]
             out_L = outdata[:, 0]
             hrir_L = outdata[:, 0]
 
@@ -722,6 +818,7 @@ class AudioEngine(QObject):
         if h + f <= b:
             self.viz_ring_in[h:h+f] = in_block[:, 0]
             self.viz_ring_out[h:h+f] = out_L
+            self.viz_ring_float[h:h+f] = pregain_L
             self.viz_ring_hrir[h:h+f] = hrir_L[:f]
             new_h = (h + f) % b
         else:
@@ -731,7 +828,10 @@ class AudioEngine(QObject):
             
             self.viz_ring_out[h:] = out_L[:wrap]
             self.viz_ring_out[:f-wrap] = out_L[wrap:]
-            
+
+            self.viz_ring_float[h:] = pregain_L[:wrap]
+            self.viz_ring_float[:f-wrap] = pregain_L[wrap:]
+
             self.viz_ring_hrir[h:] = hrir_L[:wrap]
             self.viz_ring_hrir[:f-wrap] = hrir_L[wrap:]
             
